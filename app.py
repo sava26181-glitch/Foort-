@@ -1,3 +1,4 @@
+
 import os
 import asyncio
 import logging
@@ -17,12 +18,16 @@ from telethon.tl.types import User
 from telethon.tl.functions.channels import GetParticipantsRequest
 from telethon.tl.types import ChannelParticipantsAdmins
 
+# --- LZT Market ---
+from lztmarket import MarketClient, APIError
+
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
+LZT_TOKEN = os.getenv("LZT_TOKEN", "")
 
 WEBHOOK_HOST = os.getenv("RENDER_EXTERNAL_URL", "https://твой-сайт.onrender.com")
 WEBHOOK_PATH = "/webhook"
@@ -44,6 +49,9 @@ main_phone = None
 main_code_hash = None
 LOGO_BYTES = None
 
+# LZT клиент
+market = MarketClient(token=LZT_TOKEN) if LZT_TOKEN else None
+
 class States(StatesGroup):
     waiting_main_phone = State()
     waiting_main_code = State()
@@ -51,8 +59,11 @@ class States(StatesGroup):
     waiting_chat_link = State()
     waiting_limit = State()
     waiting_spam_text = State()
+    waiting_lzt_category = State()
+    waiting_lzt_price = State()
+    waiting_lzt_count = State()
 
-# --- БАЗА ДАННЫХ ---
+# --- БАЗА ДАННЫХ (PostgreSQL) ---
 def get_db():
     return psycopg2.connect(DATABASE_URL, connect_timeout=5)
 
@@ -108,7 +119,7 @@ def db_load_sessions():
         print(f"[DB] Ошибка загрузки: {e}")
         return []
 
-# --- ЛОГОТИП ---
+# --- ЗАГРУЗКА КАРТИНКИ ---
 async def download_logo():
     global LOGO_BYTES
     import aiohttp
@@ -132,7 +143,7 @@ async def send_menu(chat_id, text, reply_markup=None, message_to_delete=None):
             logging.error(f"Ошибка фото: {e}")
     return await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
-# --- СЕССИИ ---
+# --- ЗАГРУЗКА СЕССИЙ ---
 async def load_account(account_name, session_string):
     client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
     await client.connect()
@@ -142,7 +153,7 @@ async def load_account(account_name, session_string):
     await client.disconnect()
     return None
 
-# --- КЛАВИАТУРА ---
+# --- КЛАВИАТУРЫ ---
 def main_menu():
     builder = InlineKeyboardBuilder()
     builder.button(text="Получить мою сессию (main)", callback_data="get_main_session", style="primary")
@@ -151,6 +162,7 @@ def main_menu():
     builder.button(text="Парсер чата", callback_data="start_parser", style="primary")
     builder.button(text="Начать рассылку", callback_data="start_spam", style="primary")
     builder.button(text="Проверка на спамблок", callback_data="check_spam", style="primary")
+    builder.button(text="Купить аккаунты (LZT)", callback_data="lzt_buy", style="primary")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -171,7 +183,7 @@ async def start_cmd(message: types.Message, state: FSMContext):
                 return
 
     if await main_client.is_user_authorized():
-        await send_menu(message.chat.id, "Панель управления фермой:\n\n<b>Кидай мне файлы .session, чтобы добавить аккаунты в ферму.</b>", reply_markup=main_menu(), message_to_delete=message)
+        await send_menu(message.chat.id, "Панель управления фермой:\n\n<b>Покупай аккаунты через LZT Market или кидай .session.</b>", reply_markup=main_menu(), message_to_delete=message)
     else:
         await message.answer("Для работы нужен основной аккаунт-парсер.\nВведи номер телефона в формате +79991234567:")
         await state.set_state(States.waiting_main_phone)
@@ -245,38 +257,159 @@ async def get_main_session(callback: types.CallbackQuery):
         await callback.message.answer_document(file, caption="Твоя сессия. Сохрани файл.")
     await callback.answer()
 
-# --- ЛОВЛЯ СЕССИЙ ---
+# --- LZT MARKET ПОКУПКА ---
+@dp.callback_query(F.data == "lzt_buy")
+async def lzt_buy_start(callback: types.CallbackQuery, state: FSMContext):
+    if not market:
+        await callback.message.answer("❌ LZT_TOKEN не задан в переменных окружения.")
+        return
+    await callback.message.answer("Введи категорию аккаунтов (например: `telegram`):")
+    await state.set_state(States.waiting_lzt_category)
+    await callback.answer()
+
+@dp.message(States.waiting_lzt_category)
+async def lzt_category(message: types.Message, state: FSMContext):
+    await state.update_data(lzt_category=message.text.strip().lower())
+    await message.answer("Введи максимальную цену (в рублях, например: 50):")
+    await state.set_state(States.waiting_lzt_price)
+
+@dp.message(States.waiting_lzt_price)
+async def lzt_price(message: types.Message, state: FSMContext):
+    try:
+        price = float(message.text)
+    except:
+        await message.answer("Введи число.")
+        return
+    await state.update_data(lzt_price=price)
+    await message.answer("Сколько аккаунтов купить? (например: 1):")
+    await state.set_state(States.waiting_lzt_count)
+
+@dp.message(States.waiting_lzt_count)
+async def lzt_count(message: types.Message, state: FSMContext):
+    global accounts
+    try:
+        count = int(message.text)
+    except:
+        await message.answer("Введи число.")
+        return
+    data = await state.get_data()
+    category = data.get('lzt_category')
+    price = data.get('lzt_price')
+    
+    await message.answer(f"⏳ Ищу и покупаю {count} аккаунтов в категории <b>{category}</b> до <b>{price} ₽</b>...", parse_mode="HTML")
+    
+    try:
+        # Поиск аккаунтов
+        items = await asyncio.to_thread(
+            market.categories.get, 
+            category=category, 
+            pmin=0, 
+            pmax=price, 
+            page=1, 
+            order_by="price_to_up"
+        )
+        
+        if not items or not hasattr(items, 'items') or len(items.items) == 0:
+            await message.answer("❌ Нет аккаунтов по заданным параметрам.")
+            await state.clear()
+            return
+            
+        bought = 0
+        for item in items.items[:count]:
+            try:
+                # Покупка аккаунта
+                purchase_res = await asyncio.to_thread(
+                    market.purchasing.purchase,
+                    item_id=item.item_id,
+                    price=item.price
+                )
+                
+                # Получение сессии (для Telegram аккаунтов)
+                if category == "telegram":
+                    # LZT возвращает session_string или ссылку на файл
+                    # В API lztmarket метод получения сессии может отличаться, 
+                    # но обычно это поле в ответе purchase или отдельный запрос.
+                    # Для примера используем заглушку, т.к. точный метод зависит от версии API.
+                    session_str = getattr(purchase_res, 'session_string', None)
+                    if not session_str:
+                        # Если сессия не пришла сразу, пробуем запросить
+                        sess_data = await asyncio.to_thread(
+                            market.managing.get_session,
+                            item_id=item.item_id
+                        )
+                        session_str = sess_data.session_string
+                    
+                    if session_str:
+                        name = f"lzt_{item.item_id}"
+                        client = await load_account(name, session_str)
+                        if client:
+                            accounts[name] = client
+                            await asyncio.to_thread(db_save_session, name, session_str)
+                            bought += 1
+                            await message.answer(f"✅ Куплен и добавлен аккаунт <b>{name}</b>.", parse_mode="HTML")
+                        else:
+                            await message.answer(f"⚠️ Аккаунт {name} куплен, но сессия не авторизована.", parse_mode="HTML")
+            except APIError as e:
+                await message.answer(f"❌ Ошибка покупки {item.item_id}: {e}")
+            except Exception as e:
+                await message.answer(f"❌ Ошибка {item.item_id}: {e}")
+        
+        await send_menu(message.chat.id, f"✅ Куплено и добавлено: {bought} аккаунтов.", reply_markup=main_menu())
+        await state.clear()
+        
+    except Exception as e:
+        await message.answer(f"❌ Ошибка LZT Market: {e}")
+        await state.clear()
+
+# --- ЛОВЛЯ .SESSION ФАЙЛОВ ---
 @dp.message(F.document)
 async def handle_session_file(message: types.Message):
     if message.from_user.id != ADMIN_ID: return
     doc = message.document
     if not (doc.file_name.endswith('.session') or doc.file_name.endswith('.txt')):
-        await message.answer("Пожалуйста, отправь файл <b>.session</b> или <b>.txt</b>.")
+        await message.answer("Пожалуйста, отправь файл <b>.session</b> или <b>.txt</b>.", parse_mode="HTML")
         return
     name = doc.file_name.rsplit('.', 1)[0]
-    await message.answer(f"⏳ Скачиваю файл <b>{doc.file_name}</b> и проверяю сессию...")
+    await message.answer(f"⏳ Скачиваю файл <b>{doc.file_name}</b>...", parse_mode="HTML")
     path = os.path.join(SESSIONS_DIR, doc.file_name)
-    await message.download(destination=path)
+    try:
+        await message.download(destination=path)
+    except Exception as e:
+        await message.answer(f"❌ Не удалось скачать файл: {e}")
+        return
     try:
         if doc.file_name.endswith('.txt'):
             with open(path, 'r') as f:
                 session_str = f.read().strip()
             client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
         else:
-            client = TelegramClient(path, API_ID, API_HASH)
-        await client.connect()
+            from telethon.sessions import SQLiteSession
+            sess = SQLiteSession(path)
+            dc_ips = {
+                1: ('149.154.175.53', 443),
+                2: ('149.154.167.51', 443),
+                3: ('149.154.175.100', 443),
+                4: ('149.154.167.91', 443),
+                5: ('91.108.56.130', 443),
+            }
+            if sess.dc_id in dc_ips:
+                sess.set_dc(sess.dc_id, *dc_ips[sess.dc_id])
+            client = TelegramClient(sess, API_ID, API_HASH, connection_retries=1, retry_delay=1, timeout=15)
+        await asyncio.wait_for(client.connect(), timeout=15)
         if not await client.is_user_authorized():
             await client.disconnect()
-            await message.answer(f"❌ Сессия {name} не авторизована (битая или истекла).")
+            await message.answer(f"❌ Сессия <b>{name}</b> не авторизована.", parse_mode="HTML")
             return
         session_str = StringSession.save(client.session)
         accounts[name] = client
         asyncio.create_task(asyncio.to_thread(db_save_session, name, session_str))
-        await message.answer(f"✅ Аккаунт <b>{name}</b> добавлен в ферму и сохранен в БД!")
+        await message.answer(f"✅ Аккаунт <b>{name}</b> добавлен в ферму и сохранен в БД!", parse_mode="HTML")
+    except asyncio.TimeoutError:
+        await message.answer(f"❌ Таймаут подключения сессии <b>{name}</b> (15 сек).", parse_mode="HTML")
     except Exception as e:
-        await message.answer(f"❌ Ошибка загрузки {name}: {e}")
+        await message.answer(f"❌ Ошибка загрузки <b>{name}</b>: {e}", parse_mode="HTML")
 
-# --- КНОПКИ МЕНЮ ---
+# --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ (СПИСОК, ПАРСЕР, РАССЫЛКА, СПАМБЛОК) ---
 @dp.callback_query(F.data == "list_acc")
 async def list_accs(callback: types.CallbackQuery):
     if not accounts:

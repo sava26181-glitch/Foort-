@@ -45,9 +45,16 @@ main_code_hash = None
 LOGO_BYTES = None
 
 class States(StatesGroup):
+    # main parser auth
     waiting_main_phone = State()
     waiting_main_code = State()
     waiting_main_password = State()
+    # farm account auth
+    waiting_farm_phone = State()
+    waiting_farm_code = State()
+    waiting_farm_password = State()
+    waiting_farm_name = State()
+    # other
     waiting_chat_link = State()
     waiting_limit = State()
     waiting_spam_text = State()
@@ -138,6 +145,7 @@ async def load_account(name, sess_str):
 def main_menu():
     b = InlineKeyboardBuilder()
     b.button(text="Получить сессию (main)", callback_data="get_main_session", style="primary")
+    b.button(text="Добавить аккаунт", callback_data="add_acc", style="primary")
     b.button(text="Список аккаунтов", callback_data="list_acc", style="primary")
     b.button(text="Список юзеров", callback_data="list_users", style="primary")
     b.button(text="Парсер чата", callback_data="start_parser", style="primary")
@@ -146,7 +154,7 @@ def main_menu():
     b.adjust(1)
     return b.as_markup()
 
-# --- АВТОРИЗАЦИЯ ---
+# --- MAIN PARSER AUTH ---
 @dp.message(CommandStart())
 async def start_cmd(message: types.Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID: return
@@ -160,7 +168,7 @@ async def start_cmd(message: types.Message, state: FSMContext):
         await send_menu(message.chat.id, "Панель управления фермой:",
                         reply_markup=main_menu(), message_to_delete=message)
     else:
-        await message.answer("Введи номер телефона (+7999...):")
+        await message.answer("Введи номер телефона парсера (+7999...):")
         await state.set_state(States.waiting_main_phone)
 
 @dp.message(States.waiting_main_phone)
@@ -211,7 +219,90 @@ async def get_main_session(callback: types.CallbackQuery):
     await callback.message.answer(f"<code>{s}</code>", parse_mode="HTML")
     await callback.answer()
 
-# --- ФАЙЛЫ СЕССИЙ ---
+# --- FARM ACCOUNT AUTH (phone -> code -> 2fa) ---
+@dp.callback_query(F.data == "add_acc")
+async def add_acc_start(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.answer("Введи номер телефона аккаунта (+7999...):")
+    await state.set_state(States.waiting_farm_phone)
+    await callback.answer()
+
+@dp.message(States.waiting_farm_phone)
+async def farm_phone(message: types.Message, state: FSMContext):
+    phone = message.text.strip()
+    await state.update_data(farm_phone=phone)
+    try:
+        temp_client = TelegramClient(StringSession(), API_ID, API_HASH)
+        await temp_client.connect()
+        sent = await temp_client.send_code_request(phone)
+        await state.update_data(farm_code_hash=sent.phone_code_hash)
+        await state.update_data(farm_temp_session=StringSession.save(temp_client.session))
+        await temp_client.disconnect()
+        await message.answer("Код из Telegram:")
+        await state.set_state(States.waiting_farm_code)
+    except Exception as e:
+        await message.answer(f"Ошибка отправки кода: {e}")
+        await state.clear()
+
+@dp.message(States.waiting_farm_code)
+async def farm_code(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    phone = data['farm_phone']
+    code_hash = data['farm_code_hash']
+    sess_str = data['farm_temp_session']
+    code = message.text.replace(" ", "")
+    try:
+        client = TelegramClient(StringSession(sess_str), API_ID, API_HASH)
+        await client.connect()
+        await client.sign_in(phone, code, phone_code_hash=code_hash)
+        new_sess = StringSession.save(client.session)
+        await state.update_data(farm_new_session=new_sess)
+        await state.update_data(farm_client_obj=client)
+        await message.answer("Имя для аккаунта (латиница, без пробелов):")
+        await state.set_state(States.waiting_farm_name)
+    except Exception as e:
+        if "password" in str(e).lower() or "Two-step" in str(e):
+            await message.answer("Пароль 2FA:")
+            await state.set_state(States.waiting_farm_password)
+        else:
+            await message.answer(f"Ошибка: {e}")
+            await state.clear()
+
+@dp.message(States.waiting_farm_password)
+async def farm_pass(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    phone = data['farm_phone']
+    code_hash = data['farm_code_hash']
+    sess_str = data['farm_temp_session']
+    try:
+        client = TelegramClient(StringSession(sess_str), API_ID, API_HASH)
+        await client.connect()
+        await client.sign_in(password=message.text)
+        new_sess = StringSession.save(client.session)
+        await state.update_data(farm_new_session=new_sess)
+        await state.update_data(farm_client_obj=client)
+        await message.answer("Имя для аккаунта (латиница, без пробелов):")
+        await state.set_state(States.waiting_farm_name)
+    except Exception as e:
+        await message.answer(f"Ошибка пароля: {e}")
+        await state.clear()
+
+@dp.message(States.waiting_farm_name)
+async def farm_name(message: types.Message, state: FSMContext):
+    name = message.text.strip().replace(" ", "_")
+    data = await state.get_data()
+    new_sess = data.get('farm_new_session')
+    client = data.get('farm_client_obj')
+    if not new_sess or not client:
+        await message.answer("Сессия потерялась. Начни заново.")
+        await state.clear()
+        return
+    accounts[name] = client
+    asyncio.create_task(asyncio.to_thread(db_save_session, name, new_sess))
+    await send_menu(message.chat.id, f"Аккаунт <b>{name}</b> добавлен в ферму и сохранён в БД.",
+                    reply_markup=main_menu(), message_to_delete=message)
+    await state.clear()
+
+# --- FILE SESSION HANDLER (bonus) ---
 @dp.message(F.document)
 async def handle_session(message: types.Message):
     if message.from_user.id != ADMIN_ID: return
@@ -250,7 +341,7 @@ async def handle_session(message: types.Message):
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
 
-# --- МЕНЮ ---
+# --- OTHER MENU ---
 @dp.callback_query(F.data == "list_acc")
 async def list_acc(callback: types.CallbackQuery):
     txt = "Аккаунты:\n" + "\n".join(f"- {n}" for n in accounts) if accounts else "Нет."

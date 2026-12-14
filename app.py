@@ -34,6 +34,9 @@ logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
+SESSIONS_DIR = "sessions"
+os.makedirs(SESSIONS_DIR, exist_ok=True)
+
 accounts = {}
 parsed_users = set()
 main_client = None
@@ -54,7 +57,9 @@ def get_db():
     return psycopg2.connect(DATABASE_URL)
 
 def init_db():
-    if not DATABASE_URL: return
+    if not DATABASE_URL:
+        print("[DB] DATABASE_URL не задан, работаем без БД.")
+        return
     try:
         conn = get_db()
         cur = conn.cursor()
@@ -131,12 +136,8 @@ async def send_menu(chat_id, text, reply_markup=None, message_to_delete=None):
     return await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
 # --- ЗАГРУЗКА СЕССИЙ ---
-async def load_account(account_name, session_string=None):
-    if session_string:
-        client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
-    else:
-        return None
-        
+async def load_account(account_name, session_string):
+    client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
     await client.connect()
     if await client.is_user_authorized():
         accounts[account_name] = client
@@ -259,32 +260,38 @@ async def handle_session_file(message: types.Message):
     if message.from_user.id != ADMIN_ID: return
     
     doc = message.document
-    if not doc.file_name.endswith('.session') and not doc.file_name.endswith('.txt'):
-        await message.answer("Пожалуйста, отправь файл с расширением <b>.session</b> или <b>.txt</b>.")
+    if not (doc.file_name.endswith('.session') or doc.file_name.endswith('.txt')):
+        await message.answer("Пожалуйста, отправь файл <b>.session</b> или <b>.txt</b>.")
         return
 
     name = doc.file_name.rsplit('.', 1)[0]
     
-    path = f"temp_{name}.session"
+    path = os.path.join(SESSIONS_DIR, doc.file_name)
     await message.download(destination=path)
     
-    if doc.file_name.endswith('.txt'):
-        with open(path, 'r') as f:
-            session_str = f.read().strip()
-    else:
-        # Читаем бинарный .session и конвертируем в StringSession
-        from telethon.sessions import SQLiteSession
-        sqlite_sess = SQLiteSession(path)
-        session_str = StringSession.save(sqlite_sess)
+    try:
+        if doc.file_name.endswith('.txt'):
+            with open(path, 'r') as f:
+                session_str = f.read().strip()
+            client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+        else:
+            client = TelegramClient(path, API_ID, API_HASH)
+            
+        await client.connect()
         
-    if os.path.exists(path): os.remove(path)
-        
-    client = await load_account(name, session_string=session_str)
-    if client:
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            await message.answer(f"❌ Сессия {name} не авторизована (битая или истекла).")
+            return
+            
+        session_str = client.session.save()
         db_save_session(name, session_str)
+        
+        accounts[name] = client
         await message.answer(f"✅ Аккаунт <b>{name}</b> добавлен в ферму и сохранен в БД!")
-    else:
-        await message.answer(f"❌ Не удалось загрузить сессию <b>{name}</b>.")
+        
+    except Exception as e:
+        await message.answer(f"❌ Ошибка загрузки {name}: {e}")
 
 # --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
 @dp.callback_query(F.data == "list_acc")

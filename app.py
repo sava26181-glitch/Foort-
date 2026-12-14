@@ -10,6 +10,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiogram.types import BufferedInputFile
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import User
@@ -23,10 +24,12 @@ ADMIN_ID = int(os.getenv("ADMIN_ID"))
 API_ID = int(os.getenv("API_ID"))
 API_HASH = os.getenv("API_HASH")
 
-# URL для вебхука (Render подставит свой)
 WEBHOOK_HOST = os.getenv("RENDER_EXTERNAL_URL", "https://твой-сайт.onrender.com")
 WEBHOOK_PATH = "/webhook"
 WEBHOOK_URL = f"{WEBHOOK_HOST}{WEBHOOK_PATH}"
+
+# Ссылка на твою картинку с GitHub
+LOGO_URL = "https://raw.githubusercontent.com/sava26181-glitch/Foort-/main/IMG_8184.jpeg"
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
@@ -40,6 +43,7 @@ parsed_users = set()
 main_client = None
 main_phone = None
 main_code_hash = None
+LOGO_BYTES = None
 
 class States(StatesGroup):
     waiting_main_phone = State()
@@ -50,6 +54,33 @@ class States(StatesGroup):
     waiting_chat_link = State()
     waiting_limit = State()
     waiting_spam_text = State()
+
+# --- ЗАГРУЗКА КАРТИНКИ ---
+async def download_logo():
+    global LOGO_BYTES
+    import aiohttp
+    async with aiohttp.ClientSession() as session:
+        try:
+            async with session.get(LOGO_URL) as resp:
+                if resp.status == 200:
+                    LOGO_BYTES = await resp.read()
+        except Exception as e:
+            logging.error(f"Ошибка загрузки лого: {e}")
+
+# --- ОТПРАВКА С КАРТИНКОЙ ---
+async def send_menu(chat_id, text, reply_markup=None, message_to_delete=None):
+    if message_to_delete:
+        try: await message_to_delete.delete()
+        except: pass
+    
+    if LOGO_BYTES:
+        photo = BufferedInputFile(LOGO_BYTES, filename="logo.jpg")
+        try:
+            return await bot.send_photo(chat_id, photo, caption=text, reply_markup=reply_markup, parse_mode="HTML")
+        except Exception as e:
+            logging.error(f"Ошибка фото: {e}")
+            
+    return await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
 # --- КОНВЕРТАЦИЯ TDATA ---
 def extract_session_from_tdata(zip_path, account_name):
@@ -99,11 +130,15 @@ async def load_account(account_name):
 # --- КЛАВИАТУРЫ ---
 def main_menu():
     builder = InlineKeyboardBuilder()
-    builder.button(text="Загрузить аккаунт (tdata)", callback_data="upload_acc")
-    builder.button(text="Список аккаунтов", callback_data="list_acc")
-    builder.button(text="Парсер чата", callback_data="start_parser")
-    builder.button(text="Начать рассылку", callback_data="start_spam")
-    builder.adjust(2, 2)
+    # Синие кнопки
+    builder.button(text="Загрузить аккаунт (tdata)", callback_data="upload_acc", style="primary")
+    builder.button(text="Список аккаунтов", callback_data="list_acc", style="primary")
+    builder.button(text="Список юзернеймов", callback_data="list_users", style="primary")
+    builder.button(text="Парсер чата", callback_data="start_parser", style="primary")
+    builder.button(text="Начать рассылку", callback_data="start_spam", style="primary")
+    builder.button(text="Проверка на спамблок", callback_data="check_spam", style="primary")
+    # Делаем кнопки широкими
+    builder.adjust(1)
     return builder.as_markup()
 
 # --- АВТОРИЗАЦИЯ ---
@@ -124,7 +159,7 @@ async def start_cmd(message: types.Message, state: FSMContext):
             return
 
     if await main_client.is_user_authorized():
-        await message.answer("Меню управления фермой:", reply_markup=main_menu())
+        await send_menu(message.chat.id, "Панель управления фермой:", reply_markup=main_menu(), message_to_delete=message)
     else:
         await message.answer("Для работы нужен основной аккаунт-парсер.\nВведи номер телефона в формате +79991234567:")
         await state.set_state(States.waiting_main_phone)
@@ -140,7 +175,7 @@ async def auth_phone(message: types.Message, state: FSMContext):
             
         sent_code = await main_client.send_code_request(main_phone)
         main_code_hash = sent_code.phone_code_hash
-        await message.answer("Код отправлен. Введи его сюда (можно с пробелом, если пришел так):")
+        await message.answer("Код отправлен. Введи его сюда:")
         await state.set_state(States.waiting_main_code)
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
@@ -156,7 +191,7 @@ async def auth_code(message: types.Message, state: FSMContext):
             await main_client.connect()
             
         await main_client.sign_in(main_phone, code, phone_code_hash=main_code_hash)
-        await message.answer("✅ Аккаунт-парсер авторизован!", reply_markup=main_menu())
+        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!", reply_markup=main_menu(), message_to_delete=message)
         await state.clear()
     except Exception as e:
         if "Two-step verification" in str(e) or "password" in str(e).lower():
@@ -173,7 +208,7 @@ async def auth_password(message: types.Message, state: FSMContext):
     
     try:
         await main_client.sign_in(password=password)
-        await message.answer("✅ Аккаунт-парсер авторизован!", reply_markup=main_menu())
+        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!", reply_markup=main_menu(), message_to_delete=message)
         await state.clear()
     except Exception as e:
         await message.answer(f"Ошибка пароля: {e}")
@@ -215,7 +250,7 @@ async def process_file(message: types.Message, state: FSMContext):
     client = await load_account_from_string(session_string, name)
     if client:
         client.session.save()
-        await message.answer(f"✅ Аккаунт {name} добавлен.")
+        await send_menu(message.chat.id, f"✅ Аккаунт {name} добавлен.", reply_markup=main_menu(), message_to_delete=message)
     else:
         await message.answer(f"❌ Ошибка авторизации.")
     await state.clear()
@@ -225,8 +260,21 @@ async def list_accs(callback: types.CallbackQuery):
     if not accounts:
         await callback.message.answer("Нет аккаунтов.")
     else:
-        text = "Аккаунты:\n" + "\n".join([f"- {n}" for n in accounts])
-        await callback.message.answer(text)
+        text = "<b>Аккаунты в ферме:</b>\n" + "\n".join([f"- <code>{n}</code>" for n in accounts])
+        await send_menu(callback.message.chat.id, text, reply_markup=main_menu(), message_to_delete=callback.message)
+    await callback.answer()
+
+@dp.callback_query(F.data == "list_users")
+async def list_users(callback: types.CallbackQuery):
+    if not parsed_users:
+        await callback.message.answer("Список пуст. Сначала спарси чат.")
+    else:
+        # Показываем первые 50 штук, чтобы не превысить лимит сообщения
+        users_list = list(parsed_users)[:50]
+        text = f"<b>Спарсенные юзернеймы (всего {len(parsed_users)}):</b>\n\n" + "\n".join([f"- @{u}" for u in users_list])
+        if len(parsed_users) > 50:
+            text += "\n...и другие."
+        await send_menu(callback.message.chat.id, text, reply_markup=main_menu(), message_to_delete=callback.message)
     await callback.answer()
 
 # --- ПАРСЕР ---
@@ -291,7 +339,7 @@ async def process_limit(message: types.Message, state: FSMContext):
             if count % 100 == 0:
                 await message.answer(f"Обработано {count} сообщений...")
 
-        await message.answer(f"✅ Парсинг завершен.\nСобрано юзернеймов: {len(parsed_users)}")
+        await send_menu(message.chat.id, f"✅ Парсинг завершен.\nСобрано: {len(parsed_users)}", reply_markup=main_menu(), message_to_delete=message)
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
     
@@ -323,34 +371,57 @@ async def do_spam(message: types.Message, state: FSMContext):
         acc_name, client = acc_list[acc_index]
         try:
             await client.send_message(username, text)
-            await message.answer(f"✅ {username} <- {acc_name}")
+            await message.answer(f"✅ @{username} <- {acc_name}")
         except Exception as e:
-            await message.answer(f"❌ {username} ошибка: {e}")
+            await message.answer(f"❌ @{username} ошибка: {e}")
         
         acc_index = (acc_index + 1) % len(acc_list)
         await asyncio.sleep(5)
     
-    await message.answer("Рассылка завершена.")
+    await send_menu(message.chat.id, "Рассылка завершена.", reply_markup=main_menu(), message_to_delete=message)
     await state.clear()
+
+# --- ПРОВЕРКА НА СПАМБЛОК ---
+@dp.callback_query(F.data == "check_spam")
+async def check_spam(callback: types.CallbackQuery):
+    if not accounts:
+        await callback.message.answer("Нет аккаунтов для проверки.")
+        return
+    
+    await callback.message.answer("Проверяю аккаунты на спамблок...")
+    
+    for name, client in accounts.items():
+        try:
+            spambot = await client.get_entity('SpamBot')
+            await client.send_message(spambot, '/start')
+            await asyncio.sleep(2)
+            msgs = await client.get_messages(spambot, limit=1)
+            status = msgs[0].text if msgs else "Нет ответа"
+            
+            if "Good news" in status or "не заблокирован" in status.lower():
+                await callback.message.answer(f"✅ {name}: чист")
+            elif "limited" in status.lower() or "ограничен" in status.lower():
+                await callback.message.answer(f"⚠️ {name}: СПАМБЛОК\n{status[:100]}")
+            else:
+                await callback.message.answer(f"❓ {name}: {status[:50]}")
+        except Exception as e:
+            await callback.message.answer(f"❌ {name}: {e}")
+        await asyncio.sleep(5)
+    await callback.answer()
 
 # --- WEBHOOK ---
 async def on_startup(bot: Bot):
     await bot.set_webhook(WEBHOOK_URL)
+    await download_logo()
     print(f"Webhook установлен: {WEBHOOK_URL}")
 
-    # Запуск клиента
     global main_client
     main_client = TelegramClient('main_parser', API_ID, API_HASH)
     try:
         await main_client.connect()
-        if await main_client.is_user_authorized():
-            print("Основной аккаунт авторизован.")
-        else:
-            print("Основной аккаунт ждет ввода номера в боте.")
     except Exception as e:
         print(f"Ошибка подключения: {e}")
 
-    # Автозагрузка остальных сессий
     for file in os.listdir(SESSIONS_DIR):
         if file.endswith('.session'):
             name = file.replace('.session', '')
@@ -362,7 +433,6 @@ async def on_shutdown(bot: Bot):
         await main_client.disconnect()
 
 async def main():
-    # Настройка вебхука
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
 
@@ -376,7 +446,7 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080)))
     await site.start()
 
-    print("Сервер запущен на порту 8080")
+    print(f"Сервер запущен на порту {os.getenv('PORT', 8080)}")
     await asyncio.Event().wait()
 
 if __name__ == "__main__":

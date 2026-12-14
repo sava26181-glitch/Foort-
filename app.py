@@ -2,6 +2,7 @@ import os
 import asyncio
 import logging
 import io
+import psycopg2
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart
@@ -19,8 +20,9 @@ from telethon.tl.types import ChannelParticipantsAdmins
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
-API_ID = os.getenv("API_ID")
+API_ID = int(os.getenv("API_ID"))
 API_HASH = os.getenv("API_HASH")
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 WEBHOOK_HOST = os.getenv("RENDER_EXTERNAL_URL", "https://твой-сайт.onrender.com")
 WEBHOOK_PATH = "/webhook"
@@ -31,9 +33,6 @@ LOGO_URL = "https://raw.githubusercontent.com/sava26181-glitch/Foort-/main/IMG_8
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-
-SESSIONS_DIR = "sessions"
-os.makedirs(SESSIONS_DIR, exist_ok=True)
 
 accounts = {}
 parsed_users = set()
@@ -49,6 +48,60 @@ class States(StatesGroup):
     waiting_chat_link = State()
     waiting_limit = State()
     waiting_spam_text = State()
+
+# --- БАЗА ДАННЫХ (PostgreSQL) ---
+def get_db():
+    return psycopg2.connect(DATABASE_URL)
+
+def init_db():
+    if not DATABASE_URL: return
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                account_name TEXT PRIMARY KEY,
+                session_string TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT NOW()
+            )
+        """)
+        conn.commit()
+        cur.close()
+        conn.close()
+        print("[DB] Таблица sessions готова.")
+    except Exception as e:
+        print(f"[DB] Ошибка инициализации: {e}")
+
+def db_save_session(account_name, session_string):
+    if not DATABASE_URL: return
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO sessions (account_name, session_string) 
+            VALUES (%s, %s)
+            ON CONFLICT (account_name) DO UPDATE SET session_string = EXCLUDED.session_string
+        """, (account_name, session_string))
+        conn.commit()
+        cur.close()
+        conn.close()
+        print(f"[DB] Сессия {account_name} сохранена.")
+    except Exception as e:
+        print(f"[DB] Ошибка сохранения {account_name}: {e}")
+
+def db_load_sessions():
+    if not DATABASE_URL: return []
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT account_name, session_string FROM sessions")
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+        return rows
+    except Exception as e:
+        print(f"[DB] Ошибка загрузки: {e}")
+        return []
 
 # --- ЗАГРУЗКА КАРТИНКИ ---
 async def download_logo():
@@ -80,13 +133,9 @@ async def send_menu(chat_id, text, reply_markup=None, message_to_delete=None):
 # --- ЗАГРУЗКА СЕССИЙ ---
 async def load_account(account_name, session_string=None):
     if session_string:
-        # Если передана строка StringSession
         client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
     else:
-        # Если грузим из файла
-        session_path = os.path.join(SESSIONS_DIR, f"{account_name}.session")
-        if not os.path.exists(session_path): return None
-        client = TelegramClient(session_path, API_ID, API_HASH)
+        return None
         
     await client.connect()
     if await client.is_user_authorized():
@@ -115,7 +164,7 @@ async def start_cmd(message: types.Message, state: FSMContext):
     
     global main_client
     if main_client is None:
-        main_client = TelegramClient('main_parser', API_ID, API_HASH)
+        main_client = TelegramClient(StringSession(), API_ID, API_HASH)
         if not main_client.is_connected():
             try:
                 await main_client.connect()
@@ -156,7 +205,8 @@ async def auth_code(message: types.Message, state: FSMContext):
             await main_client.connect()
             
         await main_client.sign_in(main_phone, code, phone_code_hash=main_code_hash)
-        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nНажми кнопку ниже, чтобы получить свою сессию.", reply_markup=main_menu(), message_to_delete=message)
+        db_save_session("main_parser", main_client.session.save())
+        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nСессия сохранена в БД.", reply_markup=main_menu(), message_to_delete=message)
         await state.clear()
     except Exception as e:
         if "Two-step verification" in str(e) or "password" in str(e).lower():
@@ -173,7 +223,8 @@ async def auth_password(message: types.Message, state: FSMContext):
     
     try:
         await main_client.sign_in(password=password)
-        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nНажми кнопку ниже, чтобы получить свою сессию.", reply_markup=main_menu(), message_to_delete=message)
+        db_save_session("main_parser", main_client.session.save())
+        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nСессия сохранена в БД.", reply_markup=main_menu(), message_to_delete=message)
         await state.clear()
     except Exception as e:
         await message.answer(f"Ошибка пароля: {e}")
@@ -189,22 +240,20 @@ async def get_main_session(callback: types.CallbackQuery):
 
     session_string = main_client.session.save()
     
-    # Если строка не слишком длинная, шлем текстом
     if len(session_string) < 4000:
         text = (
             "<b>Твоя сессия (StringSession):</b>\n\n"
             f"<code>{session_string}</code>\n\n"
-            "Скопируй эту строку и сохрани. Для восстановления перешли ее боту."
+            "Скопируй эту строку и сохрани."
         )
         await callback.message.answer(text, parse_mode="HTML")
     else:
-        # Если длинная, шлем файлом
         file = types.InputFile(io.BytesIO(session_string.encode()), filename="main_session.txt")
         await callback.message.answer_document(file, caption="Твоя сессия. Сохрани файл.")
         
     await callback.answer()
 
-# --- ЛОВЛЯ .SESSION ФАЙЛОВ И СТРОК ---
+# --- ЛОВЛЯ .SESSION ФАЙЛОВ ---
 @dp.message(F.document)
 async def handle_session_file(message: types.Message):
     if message.from_user.id != ADMIN_ID: return
@@ -216,21 +265,26 @@ async def handle_session_file(message: types.Message):
 
     name = doc.file_name.rsplit('.', 1)[0]
     
-    path = os.path.join(SESSIONS_DIR, doc.file_name)
+    path = f"temp_{name}.session"
     await message.download(destination=path)
     
-    # Если это txt (StringSession), читаем и логинимся
     if doc.file_name.endswith('.txt'):
         with open(path, 'r') as f:
             session_str = f.read().strip()
-        client = await load_account(name, session_string=session_str)
     else:
-        client = await load_account(name)
+        # Читаем бинарный .session и конвертируем в StringSession
+        from telethon.sessions import SQLiteSession
+        sqlite_sess = SQLiteSession(path)
+        session_str = StringSession.save(sqlite_sess)
         
+    if os.path.exists(path): os.remove(path)
+        
+    client = await load_account(name, session_string=session_str)
     if client:
-        await message.answer(f"✅ Аккаунт <b>{name}</b> успешно добавлен в ферму и готов к работе!")
+        db_save_session(name, session_str)
+        await message.answer(f"✅ Аккаунт <b>{name}</b> добавлен в ферму и сохранен в БД!")
     else:
-        await message.answer(f"❌ Не удалось загрузить сессию <b>{name}</b>. Файл поврежден или недействителен.")
+        await message.answer(f"❌ Не удалось загрузить сессию <b>{name}</b>.")
 
 # --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
 @dp.callback_query(F.data == "list_acc")
@@ -389,19 +443,19 @@ async def on_startup(bot: Bot):
     await download_logo()
     print(f"Webhook установлен: {WEBHOOK_URL}")
 
-    global main_client
-    main_client = TelegramClient('main_parser', API_ID, API_HASH)
-    try:
-        await main_client.connect()
-        print("Основной аккаунт подключен.")
-    except Exception as e:
-        print(f"Ошибка подключения: {e}")
+    init_db()
 
-    for file in os.listdir(SESSIONS_DIR):
-        if file.endswith('.session'):
-            name = file.replace('.session', '')
-            await load_account(name)
-            print(f"Загружен аккаунт: {name}")
+    # Загружаем сессии из БД
+    rows = db_load_sessions()
+    for name, sess_str in rows:
+        if name == "main_parser":
+            global main_client
+            main_client = TelegramClient(StringSession(sess_str), API_ID, API_HASH)
+            await main_client.connect()
+            print(f"[DB] Основной аккаунт загружен из БД.")
+        else:
+            await load_account(name, session_string=sess_str)
+            print(f"[DB] Загружен аккаунт: {name}")
 
 async def on_shutdown(bot: Bot):
     await bot.delete_webhook()

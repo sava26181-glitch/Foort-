@@ -102,7 +102,6 @@ def db_delete_session(account_name):
         conn.commit()
         cur.close()
         conn.close()
-        print(f"[DB] Сессия {account_name} удалена.")
     except Exception as e:
         print(f"[DB] Ошибка удаления: {e}")
 
@@ -192,19 +191,14 @@ async def auth_phone(message: types.Message, state: FSMContext):
             main_client = TelegramClient(StringSession(), API_ID, API_HASH)
         if not main_client.is_connected():
             await main_client.connect()
-        
-        # Запрашиваем код через SMS, чтобы он не сгорал при пересылке в Telegram
         sent = await main_client.send_code_request(phone, force_sms=True)
-        
-        # Сохраняем сессию и phone_code_hash в FSM
         session_str = StringSession.save(main_client.session)
         await state.update_data(
             main_phone=phone,
             main_code_hash=sent.phone_code_hash,
             main_session=session_str
         )
-        
-        await message.answer("Код отправлен по SMS. Введи его сюда (если код пришёл в Telegram — обфусцируй, например, прибавь 10000 и потом вычти):")
+        await message.answer("Код отправлен. Введи его (если пришёл в TG — прибавь 10000):")
         await state.set_state(States.waiting_main_code)
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
@@ -217,19 +211,20 @@ async def auth_code(message: types.Message, state: FSMContext):
     phone = data.get('main_phone')
     code_hash = data.get('main_code_hash')
     session_str = data.get('main_session')
-    
     if not phone or not code_hash or not session_str:
-        await message.answer("Сессия входа потерялась. Начни заново через /start.")
+        await message.answer("Сессия потерялась. /start заново.")
         await state.clear()
         return
-    
-    code = message.text.replace(" ", "")
+    raw = message.text.replace(" ", "")
+    try:
+        code = str(int(raw) - 10000)
+    except:
+        code = raw
     try:
         if main_client is None:
             main_client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
         if not main_client.is_connected():
             await main_client.connect()
-        
         await main_client.sign_in(phone, code, phone_code_hash=code_hash)
         sess = StringSession.save(main_client.session)
         asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", sess))
@@ -277,7 +272,7 @@ async def reset_main(callback: types.CallbackQuery, state: FSMContext):
         except: pass
     main_client = None
     await asyncio.to_thread(db_delete_session, "main_parser")
-    await callback.message.answer("Основной парсер сброшен. Введи новый номер телефона (+7999...):")
+    await callback.message.answer("Основной парсер сброшен. Введи новый номер (+7999...):")
     await state.set_state(States.waiting_main_phone)
     await callback.answer()
 
@@ -299,7 +294,7 @@ async def farm_phone(message: types.Message, state: FSMContext):
         await state.update_data(farm_code_hash=sent.phone_code_hash)
         await state.update_data(farm_temp_session=StringSession.save(temp_client.session))
         await temp_client.disconnect()
-        await message.answer("Код отправлен по SMS:")
+        await message.answer("Код отправлен. Введи (если пришёл в TG — прибавь 10000):")
         await state.set_state(States.waiting_farm_code)
     except Exception as e:
         await message.answer(f"Ошибка отправки кода: {e}")
@@ -311,7 +306,11 @@ async def farm_code(message: types.Message, state: FSMContext):
     phone = data['farm_phone']
     code_hash = data['farm_code_hash']
     sess_str = data['farm_temp_session']
-    code = message.text.replace(" ", "")
+    raw = message.text.replace(" ", "")
+    try:
+        code = str(int(raw) - 10000)
+    except:
+        code = raw
     try:
         client = TelegramClient(StringSession(sess_str), API_ID, API_HASH)
         await client.connect()
@@ -340,7 +339,7 @@ async def farm_pass(message: types.Message, state: FSMContext):
         new_sess = StringSession.save(client.session)
         await state.update_data(farm_new_session=new_sess)
         await state.update_data(farm_client_obj=client)
-        await message.answer("Имя для аккаунта (латиница, без пробелов):")
+        await message.answer("Имя для аккаунта:")
         await state.set_state(States.waiting_farm_name)
     except Exception as e:
         await message.answer(f"Ошибка пароля: {e}")
@@ -358,7 +357,7 @@ async def farm_name(message: types.Message, state: FSMContext):
         return
     accounts[name] = client
     asyncio.create_task(asyncio.to_thread(db_save_session, name, new_sess))
-    await send_menu(message.chat.id, f"Аккаунт <b>{name}</b> добавлен в ферму и сохранён в БД.",
+    await send_menu(message.chat.id, f"Аккаунт <b>{name}</b> добавлен в ферму и БД.",
                     reply_markup=main_menu(), message_to_delete=message)
     await state.clear()
 
@@ -366,7 +365,7 @@ async def farm_name(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "del_acc_list")
 async def del_acc_list(callback: types.CallbackQuery):
     if not accounts:
-        await callback.answer("Нет аккаунтов для удаления", show_alert=True)
+        await callback.answer("Нет аккаунтов", show_alert=True)
         return
     b = InlineKeyboardBuilder()
     for name in accounts.keys():
@@ -388,18 +387,18 @@ async def del_acc_do(callback: types.CallbackQuery):
         try: await client.disconnect()
         except: pass
         asyncio.create_task(asyncio.to_thread(db_delete_session, name))
-        await callback.message.answer(f"Аккаунт <b>{name}</b> удалён из фермы и БД.", parse_mode="HTML")
+        await callback.message.answer(f"Аккаунт <b>{name}</b> удалён.", parse_mode="HTML")
     except Exception as e:
-        await callback.message.answer(f"Ошибка удаления: {e}")
+        await callback.message.answer(f"Ошибка: {e}")
     await callback.answer()
 
 @dp.callback_query(F.data == "back_menu")
 async def back_menu(callback: types.CallbackQuery):
-    await send_menu(callback.message.chat.id, "Панель управления фермой:",
+    await send_menu(callback.message.chat.id, "Панель управления:",
                     reply_markup=main_menu(), message_to_delete=callback.message)
     await callback.answer()
 
-# --- FILE SESSION HANDLER ---
+# --- FILE SESSION ---
 @dp.message(F.document)
 async def handle_session(message: types.Message):
     if message.from_user.id != ADMIN_ID: return
@@ -438,7 +437,7 @@ async def handle_session(message: types.Message):
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
 
-# --- OTHER MENU ---
+# --- OTHER ---
 @dp.callback_query(F.data == "list_acc")
 async def list_acc(callback: types.CallbackQuery):
     txt = "Аккаунты:\n" + "\n".join(f"- {n}" for n in accounts) if accounts else "Нет."
@@ -460,7 +459,7 @@ async def ask_link(callback: types.CallbackQuery, state: FSMContext):
 @dp.message(States.waiting_chat_link)
 async def get_link(message: types.Message, state: FSMContext):
     await state.update_data(link=message.text.strip())
-    await message.answer("Лимит сообщений:")
+    await message.answer("Лимит:")
     await state.set_state(States.waiting_limit)
 
 @dp.message(States.waiting_limit)
@@ -492,7 +491,7 @@ async def do_parse(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "start_spam")
 async def spam_start(callback: types.CallbackQuery, state: FSMContext):
     if not parsed_users or not accounts:
-        return await callback.answer("Нет юзеров или акков", show_alert=True)
+        return await callback.answer("Нет юзеров/акков", show_alert=True)
     await callback.message.answer("Текст рассылки:")
     await state.set_state(States.waiting_spam_text)
     await callback.answer()

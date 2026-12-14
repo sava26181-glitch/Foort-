@@ -10,8 +10,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from telethon import TelegramClient
 from telethon.tl.types import User
-from opentele.td import TDesktop
-from opentele.api import API
+from tdata import TDesktop # Новая библиотека
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -28,7 +27,7 @@ SESSIONS_DIR = "sessions"
 os.makedirs(SESSIONS_DIR, exist_ok=True)
 
 accounts = {}
-parsed_users = set() # Сет, чтобы не было дублей
+parsed_users = set()
 main_client = None
 
 class States(StatesGroup):
@@ -38,7 +37,7 @@ class States(StatesGroup):
     waiting_limit = State()
     waiting_spam_text = State()
 
-# --- ФУНКЦИИ КОНВЕРТАЦИИ ---
+# --- ФУНКЦИИ КОНВЕРТАЦИИ (Под новую библиотеку) ---
 def convert_tdata_to_session(zip_path, account_name):
     extract_dir = f"temp_{account_name}"
     try:
@@ -56,11 +55,9 @@ def convert_tdata_to_session(zip_path, account_name):
 
         tdesk = TDesktop(tdata_path)
         session_path = os.path.join(SESSIONS_DIR, f"{account_name}.session")
-        tdesk.ToTelethon(
-            session=session_path,
-            api=API.TelegramDesktop,
-            flag=UseCurrentSession
-        )
+        
+        # Конвертация в сессию Telethon
+        tdesk.to_telethon(session_path)
         return session_path, None
     except Exception as e:
         return None, str(e)
@@ -142,7 +139,7 @@ async def list_accs(callback: types.CallbackQuery):
         await callback.message.answer(text)
     await callback.answer()
 
-# --- ПАРСЕР ПО ИСТОРИИ ---
+# --- ПАРСЕР ---
 @dp.callback_query(F.data == "start_parser")
 async def ask_chat_link(callback: types.CallbackQuery, state: FSMContext):
     if not main_client:
@@ -176,7 +173,6 @@ async def process_limit(message: types.Message, state: FSMContext):
     try:
         entity = await main_client.get_entity(link)
         
-        # Получаем список ID админов (чтобы отсеять их)
         admins = set()
         try:
             async for user in main_client.iter_participants(entity, filter=ChannelParticipantsAdmins):
@@ -185,18 +181,11 @@ async def process_limit(message: types.Message, state: FSMContext):
             pass
 
         count = 0
-        # Читаем историю сообщений
         async for msg in main_client.iter_messages(entity, limit=limit):
-            if not msg.sender_id:
-                continue
-            
-            # Если это админ — пропускаем
-            if msg.sender_id in admins:
-                continue
+            if not msg.sender_id: continue
+            if msg.sender_id in admins: continue
                 
             sender = await msg.get_sender()
-            
-            # Если это человек (не бот, не удален) и у него есть юзернейм
             if isinstance(sender, User) and not sender.bot and not sender.deleted:
                 if sender.username:
                     parsed_users.add(sender.username)

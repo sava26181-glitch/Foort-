@@ -155,6 +155,7 @@ async def load_account(name, sess_str):
 def main_menu():
     b = InlineKeyboardBuilder()
     b.button(text="Получить сессию (main)", callback_data="get_main_session", style="primary")
+    b.button(text="Сбросить парсер (main)", callback_data="reset_main", style="danger")
     b.button(text="Добавить аккаунт", callback_data="add_acc", style="primary")
     b.button(text="Удалить аккаунт", callback_data="del_acc_list", style="primary")
     b.button(text="Список аккаунтов", callback_data="list_acc", style="primary")
@@ -228,6 +229,21 @@ async def get_main_session(callback: types.CallbackQuery):
         return await callback.answer("Не авторизован", show_alert=True)
     s = StringSession.save(main_client.session)
     await callback.message.answer(f"<code>{s}</code>", parse_mode="HTML")
+    await callback.answer()
+
+# --- RESET MAIN PARSER ---
+@dp.callback_query(F.data == "reset_main")
+async def reset_main(callback: types.CallbackQuery, state: FSMContext):
+    global main_client
+    try:
+        if main_client:
+            try: await main_client.disconnect()
+            except: pass
+    except: pass
+    main_client = None
+    await asyncio.to_thread(db_delete_session, "main_parser")
+    await callback.message.answer("Основной парсер сброшен. Введи новый номер телефона (+7999...):")
+    await state.set_state(States.waiting_main_phone)
     await callback.answer()
 
 # --- FARM ACCOUNT AUTH ---
@@ -311,7 +327,7 @@ async def farm_name(message: types.Message, state: FSMContext):
                     reply_markup=main_menu(), message_to_delete=message)
     await state.clear()
 
-# --- DELETE ACCOUNT ---
+# --- DELETE FARM ACCOUNT ---
 @dp.callback_query(F.data == "del_acc_list")
 async def del_acc_list(callback: types.CallbackQuery):
     if not accounts:

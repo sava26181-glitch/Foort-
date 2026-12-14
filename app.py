@@ -45,16 +45,13 @@ main_code_hash = None
 LOGO_BYTES = None
 
 class States(StatesGroup):
-    # main parser auth
     waiting_main_phone = State()
     waiting_main_code = State()
     waiting_main_password = State()
-    # farm account auth
     waiting_farm_phone = State()
     waiting_farm_code = State()
     waiting_farm_password = State()
     waiting_farm_name = State()
-    # other
     waiting_chat_link = State()
     waiting_limit = State()
     waiting_spam_text = State()
@@ -97,6 +94,19 @@ def db_save_session(account_name, session_string):
         conn.close()
     except Exception as e:
         print(f"[DB] Ошибка сохранения: {e}")
+
+def db_delete_session(account_name):
+    if not DATABASE_URL: return
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM sessions WHERE account_name = %s", (account_name,))
+        conn.commit()
+        cur.close()
+        conn.close()
+        print(f"[DB] Сессия {account_name} удалена.")
+    except Exception as e:
+        print(f"[DB] Ошибка удаления: {e}")
 
 def db_load_sessions():
     if not DATABASE_URL: return []
@@ -146,6 +156,7 @@ def main_menu():
     b = InlineKeyboardBuilder()
     b.button(text="Получить сессию (main)", callback_data="get_main_session", style="primary")
     b.button(text="Добавить аккаунт", callback_data="add_acc", style="primary")
+    b.button(text="Удалить аккаунт", callback_data="del_acc_list", style="primary")
     b.button(text="Список аккаунтов", callback_data="list_acc", style="primary")
     b.button(text="Список юзеров", callback_data="list_users", style="primary")
     b.button(text="Парсер чата", callback_data="start_parser", style="primary")
@@ -219,7 +230,7 @@ async def get_main_session(callback: types.CallbackQuery):
     await callback.message.answer(f"<code>{s}</code>", parse_mode="HTML")
     await callback.answer()
 
-# --- FARM ACCOUNT AUTH (phone -> code -> 2fa) ---
+# --- FARM ACCOUNT AUTH ---
 @dp.callback_query(F.data == "add_acc")
 async def add_acc_start(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("Введи номер телефона аккаунта (+7999...):")
@@ -270,8 +281,6 @@ async def farm_code(message: types.Message, state: FSMContext):
 @dp.message(States.waiting_farm_password)
 async def farm_pass(message: types.Message, state: FSMContext):
     data = await state.get_data()
-    phone = data['farm_phone']
-    code_hash = data['farm_code_hash']
     sess_str = data['farm_temp_session']
     try:
         client = TelegramClient(StringSession(sess_str), API_ID, API_HASH)
@@ -302,7 +311,44 @@ async def farm_name(message: types.Message, state: FSMContext):
                     reply_markup=main_menu(), message_to_delete=message)
     await state.clear()
 
-# --- FILE SESSION HANDLER (bonus) ---
+# --- DELETE ACCOUNT ---
+@dp.callback_query(F.data == "del_acc_list")
+async def del_acc_list(callback: types.CallbackQuery):
+    if not accounts:
+        await callback.answer("Нет аккаунтов для удаления", show_alert=True)
+        return
+    b = InlineKeyboardBuilder()
+    for name in accounts.keys():
+        b.button(text=f"Удалить {name}", callback_data=f"del_acc_{name}", style="danger")
+    b.button(text="Назад", callback_data="back_menu", style="primary")
+    b.adjust(1)
+    await send_menu(callback.message.chat.id, "Выбери аккаунт для удаления:",
+                    reply_markup=b.as_markup(), message_to_delete=callback.message)
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("del_acc_"))
+async def del_acc_do(callback: types.CallbackQuery):
+    name = callback.data.split("del_acc_", 1)[1]
+    if name not in accounts:
+        await callback.answer("Не найден", show_alert=True)
+        return
+    try:
+        client = accounts.pop(name)
+        try: await client.disconnect()
+        except: pass
+        asyncio.create_task(asyncio.to_thread(db_delete_session, name))
+        await callback.message.answer(f"Аккаунт <b>{name}</b> удалён из фермы и БД.", parse_mode="HTML")
+    except Exception as e:
+        await callback.message.answer(f"Ошибка удаления: {e}")
+    await callback.answer()
+
+@dp.callback_query(F.data == "back_menu")
+async def back_menu(callback: types.CallbackQuery):
+    await send_menu(callback.message.chat.id, "Панель управления фермой:",
+                    reply_markup=main_menu(), message_to_delete=callback.message)
+    await callback.answer()
+
+# --- FILE SESSION HANDLER ---
 @dp.message(F.document)
 async def handle_session(message: types.Message):
     if message.from_user.id != ADMIN_ID: return

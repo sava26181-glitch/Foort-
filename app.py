@@ -1,8 +1,6 @@
 import os
 import asyncio
 import logging
-import zipfile
-import shutil
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart
@@ -16,7 +14,6 @@ from telethon.sessions import StringSession
 from telethon.tl.types import User
 from telethon.tl.functions.channels import GetParticipantsRequest
 from telethon.tl.types import ChannelParticipantsAdmins
-from tdata_reader import read_tdata
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -48,8 +45,6 @@ class States(StatesGroup):
     waiting_main_phone = State()
     waiting_main_code = State()
     waiting_main_password = State()
-    waiting_name = State()
-    waiting_file = State()
     waiting_chat_link = State()
     waiting_limit = State()
     waiting_spam_text = State()
@@ -91,40 +86,7 @@ async def send_session_file(chat_id, session_path, account_name):
                 caption=f"Сессия для <b>{account_name}</b>.\nСохрани файл, чтобы восстановить аккаунт после перезапуска."
             )
 
-# --- КОНВЕРТАЦИЯ TDATA ---
-def extract_session_from_tdata(zip_path, account_name):
-    extract_dir = f"temp_{account_name}"
-    try:
-        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-            zip_ref.extractall(extract_dir)
-        
-        tdata_path = None
-        for root, dirs, files in os.walk(extract_dir):
-            if "key_datas" in files:
-                tdata_path = root
-                break
-        
-        if not tdata_path:
-            return None, "Не найдена папка tdata."
-
-        acc = read_tdata(tdata_path)
-        return acc.to_string_session(), None
-    except Exception as e:
-        return None, str(e)
-    finally:
-        if os.path.exists(extract_dir):
-            shutil.rmtree(extract_dir)
-
 # --- ЗАГРУЗКА СЕССИЙ ---
-async def load_account_from_string(session_string, account_name):
-    client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
-    await client.connect()
-    if await client.is_user_authorized():
-        accounts[account_name] = client
-        return client
-    await client.disconnect()
-    return None
-
 async def load_account(account_name):
     session_path = os.path.join(SESSIONS_DIR, f"{account_name}.session")
     if not os.path.exists(session_path): return None
@@ -139,7 +101,6 @@ async def load_account(account_name):
 # --- КЛАВИАТУРЫ ---
 def main_menu():
     builder = InlineKeyboardBuilder()
-    builder.button(text="Загрузить аккаунт (tdata)", callback_data="upload_acc", style="primary")
     builder.button(text="Список аккаунтов", callback_data="list_acc", style="primary")
     builder.button(text="Список юзернеймов", callback_data="list_users", style="primary")
     builder.button(text="Парсер чата", callback_data="start_parser", style="primary")
@@ -148,7 +109,7 @@ def main_menu():
     builder.adjust(1)
     return builder.as_markup()
 
-# --- АВТОРИЗАЦИЯ ---
+# --- АВТОРИЗАЦИЯ ОСНОВНОГО ---
 @dp.message(CommandStart())
 async def start_cmd(message: types.Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID: return
@@ -165,7 +126,7 @@ async def start_cmd(message: types.Message, state: FSMContext):
                 return
 
     if await main_client.is_user_authorized():
-        await send_menu(message.chat.id, "Панель управления фермой:", reply_markup=main_menu(), message_to_delete=message)
+        await send_menu(message.chat.id, "Панель управления фермой:\n\n<b>Кидай мне файлы .session, чтобы добавить аккаунты в ферму.</b>", reply_markup=main_menu(), message_to_delete=message)
     else:
         await message.answer("Для работы нужен основной аккаунт-парсер.\nВведи номер телефона в формате +79991234567:")
         await state.set_state(States.waiting_main_phone)
@@ -198,7 +159,6 @@ async def auth_code(message: types.Message, state: FSMContext):
             
         await main_client.sign_in(main_phone, code, phone_code_hash=main_code_hash)
         
-        # Отправляем файл сессии тебе
         session_path = os.path.join(SESSIONS_DIR, "main_parser.session")
         if os.path.exists(session_path):
             await send_session_file(message.chat.id, session_path, "main_parser")
@@ -231,71 +191,29 @@ async def auth_password(message: types.Message, state: FSMContext):
         await message.answer(f"Ошибка пароля: {e}")
         await state.clear()
 
-# --- ЗАГРУЗКА АККАУНТОВ ---
-@dp.callback_query(F.data == "upload_acc")
-async def ask_name(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer("Введи имя для нового аккаунта (латиницей):")
-    await state.set_state(States.waiting_name)
-    await callback.answer()
-
-@dp.message(States.waiting_name)
-async def process_name(message: types.Message, state: FSMContext):
-    name = message.text.strip().replace(" ", "_")
-    await state.update_data(account_name=name)
-    await message.answer(f"Имя: {name}\nТеперь отправь .zip архив с папкой tdata.")
-    await state.set_state(States.waiting_file)
-
-@dp.message(States.waiting_file, F.document)
-async def process_file(message: types.Message, state: FSMContext):
-    data = await state.get_data()
-    name = data.get("account_name")
-    if not name: await state.clear(); return
-    if not message.document.file_name.endswith('.zip'):
-        await message.answer("Нужен именно .zip архив.")
-        return
-
-    zip_path = f"temp_{name}.zip"
-    await message.download(destination=zip_path)
-    await message.answer("Конвертирую...")
-    
-    session_string, error = extract_session_from_tdata(zip_path, name)
-    if error:
-        await message.answer(f"Ошибка: {error}")
-        if os.path.exists(zip_path): os.remove(zip_path)
-        return
-    
-    if os.path.exists(zip_path): os.remove(zip_path)
-    
-    client = await load_account_from_string(session_string, name)
-    if client:
-        # Отправляем файл сессии для сохранения
-        session_path = os.path.join(SESSIONS_DIR, f"{name}.session")
-        if os.path.exists(session_path):
-            await send_session_file(message.chat.id, session_path, name)
-            
-        await send_menu(message.chat.id, f"✅ Аккаунт {name} добавлен.", reply_markup=main_menu(), message_to_delete=message)
-    else:
-        await message.answer(f"❌ Ошибка авторизации.")
-    await state.clear()
-
-# --- ВОССТАНОВЛЕНИЕ ИЗ ФАЙЛА ---
-@dp.message(F.document, F.document.file_name.endswith('.session'))
-async def restore_session(message: types.Message):
-    """Ловит .session файлы, которые ты пересылаешь боту"""
+# --- ЛОВЛЯ .SESSION ФАЙЛОВ ---
+@dp.message(F.document)
+async def handle_session_file(message: types.Message):
     if message.from_user.id != ADMIN_ID: return
     
-    file_name = message.document.file_name
-    name = file_name.replace(".session", "")
+    doc = message.document
+    if not doc.file_name.endswith('.session'):
+        await message.answer("Пожалуйста, отправь файл с расширением <b>.session</b>.")
+        return
+
+    # Имя аккаунта = имя файла без расширения
+    name = doc.file_name.replace(".session", "")
     
-    path = os.path.join(SESSIONS_DIR, file_name)
+    path = os.path.join(SESSIONS_DIR, doc.file_name)
     await message.download(destination=path)
     
     client = await load_account(name)
     if client:
-        await message.answer(f"✅ Аккаунт {name} восстановлен из файла!")
+        await message.answer(f"✅ Аккаунт <b>{name}</b> успешно добавлен в ферму и готов к работе!")
     else:
-        await message.answer(f"❌ Не удалось загрузить сессию {name}.")
+        await message.answer(f"❌ Не удалось загрузить сессию <b>{name}</b>. Файл поврежден или недействителен.")
 
+# --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
 @dp.callback_query(F.data == "list_acc")
 async def list_accs(callback: types.CallbackQuery):
     if not accounts:
@@ -317,7 +235,6 @@ async def list_users(callback: types.CallbackQuery):
         await send_menu(callback.message.chat.id, text, reply_markup=main_menu(), message_to_delete=callback.message)
     await callback.answer()
 
-# --- ПАРСЕР ---
 @dp.callback_query(F.data == "start_parser")
 async def ask_chat_link(callback: types.CallbackQuery, state: FSMContext):
     if not main_client or not await main_client.is_user_authorized():
@@ -385,7 +302,6 @@ async def process_limit(message: types.Message, state: FSMContext):
     
     await state.clear()
 
-# --- РАССЫЛКА ---
 @dp.callback_query(F.data == "start_spam")
 async def ask_spam_text(callback: types.CallbackQuery, state: FSMContext):
     if not parsed_users:
@@ -421,7 +337,6 @@ async def do_spam(message: types.Message, state: FSMContext):
     await send_menu(message.chat.id, "Рассылка завершена.", reply_markup=main_menu(), message_to_delete=message)
     await state.clear()
 
-# --- ПРОВЕРКА НА СПАМБЛОК ---
 @dp.callback_query(F.data == "check_spam")
 async def check_spam(callback: types.CallbackQuery):
     if not accounts:
@@ -459,7 +374,7 @@ async def on_startup(bot: Bot):
     main_client = TelegramClient('main_parser', API_ID, API_HASH)
     try:
         await main_client.connect()
-        print("Основной аккаунт подключен (если был сохранен).")
+        print("Основной аккаунт подключен.")
     except Exception as e:
         print(f"Ошибка подключения: {e}")
 

@@ -9,8 +9,9 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from telethon import TelegramClient
+from telethon.sessions import StringSession
 from telethon.tl.types import User
-from tdata import TDesktop # Новая библиотека
+from tdata_reader import read_tdata # Новая библиотека
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -37,8 +38,8 @@ class States(StatesGroup):
     waiting_limit = State()
     waiting_spam_text = State()
 
-# --- ФУНКЦИИ КОНВЕРТАЦИИ (Под новую библиотеку) ---
-def convert_tdata_to_session(zip_path, account_name):
+# --- ФУНКЦИЯ КОНВЕРТАЦИИ (tdata-reader) ---
+def extract_session_from_tdata(zip_path, account_name):
     extract_dir = f"temp_{account_name}"
     try:
         with zipfile.ZipFile(zip_path, 'r') as zip_ref:
@@ -53,19 +54,29 @@ def convert_tdata_to_session(zip_path, account_name):
         if not tdata_path:
             return None, "Не найдена папка tdata."
 
-        tdesk = TDesktop(tdata_path)
-        session_path = os.path.join(SESSIONS_DIR, f"{account_name}.session")
+        # Читаем tdata и получаем данные аккаунта
+        acc = read_tdata(tdata_path)
+        session_string = acc.to_string_session()
         
-        # Конвертация в сессию Telethon
-        tdesk.to_telethon(session_path)
-        return session_path, None
+        return session_string, None
     except Exception as e:
         return None, str(e)
     finally:
         if os.path.exists(extract_dir):
             shutil.rmtree(extract_dir)
 
+async def load_account_from_string(session_string, account_name):
+    client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
+    await client.connect()
+    if await client.is_user_authorized():
+        accounts[account_name] = client
+        return client
+    else:
+        await client.disconnect()
+        return None
+
 async def load_account(account_name):
+    # Загружаем из сохраненной сессии (если уже есть)
     session_path = os.path.join(SESSIONS_DIR, f"{account_name}.session")
     if not os.path.exists(session_path): return None
     client = TelegramClient(session_path, API_ID, API_HASH)
@@ -116,15 +127,19 @@ async def process_file(message: types.Message, state: FSMContext):
     await message.download(destination=zip_path)
     await message.answer("Конвертирую...")
     
-    session_path, error = convert_tdata_to_session(zip_path, name)
+    session_string, error = extract_session_from_tdata(zip_path, name)
     if error:
         await message.answer(f"Ошибка: {error}")
         os.remove(zip_path)
         return
     
     os.remove(zip_path)
-    client = await load_account(name)
+    
+    # Сохраняем сессию в файл, чтобы не потерять
+    client = await load_account_from_string(session_string, name)
     if client:
+        # Сохраняем сессию на диск
+        client.session.save()
         await message.answer(f"✅ Аккаунт {name} добавлен.")
     else:
         await message.answer(f"❌ Ошибка авторизации.")

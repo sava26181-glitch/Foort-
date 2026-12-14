@@ -204,6 +204,7 @@ async def auth_phone(message: types.Message, state: FSMContext):
 
 @dp.message(States.waiting_main_code)
 async def auth_code(message: types.Message, state: FSMContext):
+    global main_client, main_phone, main_code_hash
     code = message.text.replace(" ", "")
     try:
         if main_client is None:
@@ -225,7 +226,12 @@ async def auth_code(message: types.Message, state: FSMContext):
 
 @dp.message(States.waiting_main_password)
 async def auth_pass(message: types.Message, state: FSMContext):
+    global main_client
     try:
+        if main_client is None:
+            main_client = TelegramClient(StringSession(), API_ID, API_HASH)
+        if not main_client.is_connected():
+            await main_client.connect()
         await main_client.sign_in(password=message.text)
         sess = StringSession.save(main_client.session)
         asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", sess))
@@ -236,6 +242,7 @@ async def auth_pass(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "get_main_session")
 async def get_main_session(callback: types.CallbackQuery):
+    global main_client
     if not main_client or not await main_client.is_user_authorized():
         return await callback.answer("Не авторизован", show_alert=True)
     s = StringSession.save(main_client.session)

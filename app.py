@@ -174,8 +174,10 @@ async def start_cmd(message: types.Message, state: FSMContext):
     global main_client
     if main_client is None:
         main_client = TelegramClient(StringSession(), API_ID, API_HASH)
-        try: await main_client.connect()
-        except Exception as e: return await message.answer(f"Ошибка: {e}")
+        try:
+            await main_client.connect()
+        except Exception as e:
+            return await message.answer(f"Ошибка: {e}")
     if await main_client.is_user_authorized():
         await send_menu(message.chat.id, "Панель управления фермой:",
                         reply_markup=main_menu(), message_to_delete=message)
@@ -188,18 +190,26 @@ async def auth_phone(message: types.Message, state: FSMContext):
     global main_phone, main_code_hash, main_client
     main_phone = message.text.strip()
     try:
-        if not main_client.is_connected(): await main_client.connect()
+        if main_client is None:
+            main_client = TelegramClient(StringSession(), API_ID, API_HASH)
+        if not main_client.is_connected():
+            await main_client.connect()
         sent = await main_client.send_code_request(main_phone)
         main_code_hash = sent.phone_code_hash
         await message.answer("Код:")
         await state.set_state(States.waiting_main_code)
     except Exception as e:
-        await message.answer(f"Ошибка: {e}"); await state.clear()
+        await message.answer(f"Ошибка: {e}")
+        await state.clear()
 
 @dp.message(States.waiting_main_code)
 async def auth_code(message: types.Message, state: FSMContext):
     code = message.text.replace(" ", "")
     try:
+        if main_client is None:
+            main_client = TelegramClient(StringSession(), API_ID, API_HASH)
+        if not main_client.is_connected():
+            await main_client.connect()
         await main_client.sign_in(main_phone, code, phone_code_hash=main_code_hash)
         sess = StringSession.save(main_client.session)
         asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", sess))
@@ -210,7 +220,8 @@ async def auth_code(message: types.Message, state: FSMContext):
             await message.answer("Пароль 2FA:")
             await state.set_state(States.waiting_main_password)
         else:
-            await message.answer(f"Ошибка: {e}"); await state.clear()
+            await message.answer(f"Ошибка: {e}")
+            await state.clear()
 
 @dp.message(States.waiting_main_password)
 async def auth_pass(message: types.Message, state: FSMContext):
@@ -235,11 +246,9 @@ async def get_main_session(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "reset_main")
 async def reset_main(callback: types.CallbackQuery, state: FSMContext):
     global main_client
-    try:
-        if main_client:
-            try: await main_client.disconnect()
-            except: pass
-    except: pass
+    if main_client:
+        try: await main_client.disconnect()
+        except: pass
     main_client = None
     await asyncio.to_thread(db_delete_session, "main_parser")
     await callback.message.answer("Основной парсер сброшен. Введи новый номер телефона (+7999...):")

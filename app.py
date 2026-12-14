@@ -3,7 +3,7 @@ import asyncio
 import logging
 import io
 import psycopg2
-from aiohttp import web, ClientSession
+from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
@@ -12,7 +12,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiogram.types import BufferedInputFile
 from telethon import TelegramClient
-from telethon.sessions import StringSession
+from telethon.sessions import StringSession, SQLiteSession
 from telethon.tl.types import User
 from telethon.tl.functions.channels import GetParticipantsRequest
 from telethon.tl.types import ChannelParticipantsAdmins
@@ -23,7 +23,6 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
-LZT_TOKEN = os.getenv("LZT_TOKEN", "")
 
 WEBHOOK_HOST = os.getenv("RENDER_EXTERNAL_URL", "https://твой-сайт.onrender.com")
 WEBHOOK_PATH = "/webhook"
@@ -45,8 +44,6 @@ main_phone = None
 main_code_hash = None
 LOGO_BYTES = None
 
-LZT_API = "https://api.lzt.market"
-
 class States(StatesGroup):
     waiting_main_phone = State()
     waiting_main_code = State()
@@ -54,9 +51,6 @@ class States(StatesGroup):
     waiting_chat_link = State()
     waiting_limit = State()
     waiting_spam_text = State()
-    waiting_lzt_category = State()
-    waiting_lzt_price = State()
-    waiting_lzt_count = State()
 
 # --- БД ---
 def get_db():
@@ -77,6 +71,7 @@ def init_db():
         conn.commit()
         cur.close()
         conn.close()
+        print("[DB] Таблица sessions готова.")
     except Exception as e:
         print(f"[DB] Ошибка: {e}")
 
@@ -112,7 +107,8 @@ def db_load_sessions():
 # --- ЛОГО ---
 async def download_logo():
     global LOGO_BYTES
-    async with ClientSession() as session:
+    import aiohttp
+    async with aiohttp.ClientSession() as session:
         try:
             async with session.get(LOGO_URL) as resp:
                 if resp.status == 200:
@@ -125,7 +121,8 @@ async def send_menu(chat_id, text, reply_markup=None, message_to_delete=None):
         except: pass
     if LOGO_BYTES:
         try:
-            return await bot.send_photo(chat_id, BufferedInputFile(LOGO_BYTES, "logo.jpg"), caption=text, reply_markup=reply_markup, parse_mode="HTML")
+            return await bot.send_photo(chat_id, BufferedInputFile(LOGO_BYTES, "logo.jpg"),
+                                        caption=text, reply_markup=reply_markup, parse_mode="HTML")
         except: pass
     return await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
@@ -146,7 +143,6 @@ def main_menu():
     b.button(text="Парсер чата", callback_data="start_parser", style="primary")
     b.button(text="Рассылка", callback_data="start_spam", style="primary")
     b.button(text="Спамблок", callback_data="check_spam", style="primary")
-    b.button(text="Купить LZT", callback_data="lzt_buy", style="primary")
     b.adjust(1)
     return b.as_markup()
 
@@ -161,7 +157,8 @@ async def start_cmd(message: types.Message, state: FSMContext):
         try: await main_client.connect()
         except Exception as e: return await message.answer(f"Ошибка: {e}")
     if await main_client.is_user_authorized():
-        await send_menu(message.chat.id, "Панель управления:", reply_markup=main_menu(), message_to_delete=message)
+        await send_menu(message.chat.id, "Панель управления фермой:",
+                        reply_markup=main_menu(), message_to_delete=message)
     else:
         await message.answer("Введи номер телефона (+7999...):")
         await state.set_state(States.waiting_main_phone)
@@ -184,8 +181,9 @@ async def auth_code(message: types.Message, state: FSMContext):
     code = message.text.replace(" ", "")
     try:
         await main_client.sign_in(main_phone, code, phone_code_hash=main_code_hash)
-        asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", StringSession.save(main_client.session)))
-        await send_menu(message.chat.id, "✅ Авторизован.", reply_markup=main_menu(), message_to_delete=message)
+        sess = StringSession.save(main_client.session)
+        asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", sess))
+        await send_menu(message.chat.id, "Авторизован.", reply_markup=main_menu(), message_to_delete=message)
         await state.clear()
     except Exception as e:
         if "password" in str(e).lower() or "Two-step" in str(e):
@@ -198,124 +196,61 @@ async def auth_code(message: types.Message, state: FSMContext):
 async def auth_pass(message: types.Message, state: FSMContext):
     try:
         await main_client.sign_in(password=message.text)
-        asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", StringSession.save(main_client.session)))
-        await send_menu(message.chat.id, "✅ Авторизован.", reply_markup=main_menu(), message_to_delete=message)
+        sess = StringSession.save(main_client.session)
+        asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", sess))
+        await send_menu(message.chat.id, "Авторизован.", reply_markup=main_menu(), message_to_delete=message)
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
     await state.clear()
 
 @dp.callback_query(F.data == "get_main_session")
 async def get_main_session(callback: types.CallbackQuery):
-    if not main_client or not await main_client.is_user_authorized(): return await callback.answer("Не авторизован", show_alert=True)
+    if not main_client or not await main_client.is_user_authorized():
+        return await callback.answer("Не авторизован", show_alert=True)
     s = StringSession.save(main_client.session)
     await callback.message.answer(f"<code>{s}</code>", parse_mode="HTML")
     await callback.answer()
 
-# --- LZT API ---
-@dp.callback_query(F.data == "lzt_buy")
-async def lzt_buy_start(callback: types.CallbackQuery, state: FSMContext):
-    if not LZT_TOKEN: return await callback.message.answer("Нет LZT_TOKEN")
-    await callback.message.answer("Категория (напр. telegram):")
-    await state.set_state(States.waiting_lzt_category)
-    await callback.answer()
-
-@dp.message(States.waiting_lzt_category)
-async def lzt_cat(message: types.Message, state: FSMContext):
-    await state.update_data(lzt_cat=message.text.strip())
-    await message.answer("Макс. цена (руб):")
-    await state.set_state(States.waiting_lzt_price)
-
-@dp.message(States.waiting_lzt_price)
-async def lzt_price(message: types.Message, state: FSMContext):
-    await state.update_data(lzt_price=float(message.text))
-    await message.answer("Сколько купить:")
-    await state.set_state(States.waiting_lzt_count)
-
-@dp.message(States.waiting_lzt_count)
-async def lzt_count(message: types.Message, state: FSMContext):
-    count = int(message.text)
-    data = await state.get_data()
-    cat, price = data['lzt_cat'], data['lzt_price']
-    await message.answer(f"⏳ Ищу {count} шт. до {price} ₽...")
-    
-    headers = {"Authorization": f"Bearer {LZT_TOKEN}", "Accept": "application/json"}
-    async with ClientSession() as session:
-        # Поиск
-        url = f"{LZT_API}/{cat}?pmin=0&pmax={price}&order_by=price_to_up"
-        async with session.get(url, headers=headers) as resp:
-            if resp.status != 200:
-                return await message.answer(f"Ошибка API: {resp.status} {await resp.text()}")
-            res = await resp.json()
-            items = res.get("items", [])[:count]
-            if not items: return await message.answer("Ничего не найдено.")
-            
-            bought = 0
-            for item in items:
-                iid = item["item_id"]
-                # Покупка
-                buy_url = f"{LZT_API}/{iid}/buy"
-                async with session.post(buy_url, headers=headers, json={"price": item["price"]}) as b_resp:
-                    if b_resp.status != 200:
-                        await message.answer(f"Не купил {iid}: {b_resp.status}")
-                        continue
-                    
-                    # Получение сессии (эндпоинт /telegram-session или подобный)
-                    # У LZT API для TG это /telegram-session
-                    sess_url = f"{LZT_API}/{iid}/telegram-session"
-                    async with session.get(sess_url, headers=headers) as s_resp:
-                        if s_resp.status == 200:
-                            s_data = await s_resp.json()
-                            # В ответе обычно {"session": "..."} или просто строка
-                            session_str = s_data.get("session") or s_data.get("telegram_session")
-                            if session_str:
-                                name = f"lzt_{iid}"
-                                client = await load_account(name, session_str)
-                                if client:
-                                    accounts[name] = client
-                                    asyncio.create_task(asyncio.to_thread(db_save_session, name, session_str))
-                                    bought += 1
-                                    await message.answer(f"✅ {name} куплен и добавлен")
-                                else:
-                                    await message.answer(f"⚠️ {name} сессия не авторизована")
-                        else:
-                            await message.answer(f"Ошибка получения сессии {iid}")
-    await send_menu(message.chat.id, f"Готово. Куплено: {bought}", reply_markup=main_menu())
-    await state.clear()
-
-# --- ФАЙЛЫ .SESSION ---
+# --- ФАЙЛЫ СЕССИЙ ---
 @dp.message(F.document)
 async def handle_session(message: types.Message):
     if message.from_user.id != ADMIN_ID: return
     doc = message.document
-    if not (doc.file_name.endswith('.session') or doc.file_name.endswith('.txt')): return
+    if not (doc.file_name.endswith('.session') or doc.file_name.endswith('.txt')):
+        await message.answer("Нужен .session или .txt.")
+        return
     name = doc.file_name.rsplit('.', 1)[0]
-    await message.answer(f"⏳ Скачиваю {doc.file_name}...", parse_mode="HTML")
+    await message.answer(f"Скачиваю {doc.file_name}...")
     path = os.path.join(SESSIONS_DIR, doc.file_name)
     await message.download(destination=path)
     try:
         if doc.file_name.endswith('.txt'):
-            with open(path) as f: sess_str = f.read().strip()
+            with open(path) as f:
+                sess_str = f.read().strip()
             client = TelegramClient(StringSession(sess_str), API_ID, API_HASH)
         else:
-            from telethon.sessions import SQLiteSession
             sess = SQLiteSession(path)
-            dc_ips = {1: ('149.154.175.53', 443), 2: ('149.154.167.51', 443), 3: ('149.154.175.100', 443), 4: ('149.154.167.91', 443), 5: ('91.108.56.130', 443)}
-            if sess.dc_id in dc_ips: sess.set_dc(sess.dc_id, *dc_ips[sess.dc_id])
+            dc_ips = {1: ('149.154.175.53', 443), 2: ('149.154.167.51', 443),
+                      3: ('149.154.175.100', 443), 4: ('149.154.167.91', 443),
+                      5: ('91.108.56.130', 443)}
+            if sess.dc_id in dc_ips:
+                sess.set_dc(sess.dc_id, *dc_ips[sess.dc_id])
             client = TelegramClient(sess, API_ID, API_HASH, timeout=15)
         await asyncio.wait_for(client.connect(), timeout=15)
         if not await client.is_user_authorized():
             await client.disconnect()
-            return await message.answer(f"❌ {name} не авторизована", parse_mode="HTML")
+            await message.answer(f"{name} не авторизована.")
+            return
         sess_str = StringSession.save(client.session)
         accounts[name] = client
         asyncio.create_task(asyncio.to_thread(db_save_session, name, sess_str))
-        await message.answer(f"✅ {name} добавлен", parse_mode="HTML")
+        await message.answer(f"{name} добавлен.")
     except asyncio.TimeoutError:
-        await message.answer("❌ Таймаут 15с", parse_mode="HTML")
+        await message.answer("Таймаут 15с.")
     except Exception as e:
-        await message.answer(f"❌ Ошибка: {e}", parse_mode="HTML")
+        await message.answer(f"Ошибка: {e}")
 
-# --- ОСТАЛЬНОЕ ---
+# --- МЕНЮ ---
 @dp.callback_query(F.data == "list_acc")
 async def list_acc(callback: types.CallbackQuery):
     txt = "Аккаунты:\n" + "\n".join(f"- {n}" for n in accounts) if accounts else "Нет."
@@ -345,7 +280,7 @@ async def do_parse(message: types.Message, state: FSMContext):
     limit = int(message.text)
     link = (await state.get_data())['link']
     parsed_users.clear()
-    await message.answer("⏳ Парсинг...")
+    await message.answer("Парсинг...")
     try:
         entity = await main_client.get_entity(link)
         admins = set()
@@ -361,14 +296,15 @@ async def do_parse(message: types.Message, state: FSMContext):
                     parsed_users.add(sender.username)
             count += 1
             if count % 100 == 0: await message.answer(f"Обработано {count}...")
-        await send_menu(message.chat.id, f"✅ Собрано: {len(parsed_users)}", reply_markup=main_menu())
+        await send_menu(message.chat.id, f"Собрано: {len(parsed_users)}", reply_markup=main_menu())
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
     await state.clear()
 
 @dp.callback_query(F.data == "start_spam")
 async def spam_start(callback: types.CallbackQuery, state: FSMContext):
-    if not parsed_users or not accounts: return await callback.answer("Нет юзеров или акков", show_alert=True)
+    if not parsed_users or not accounts:
+        return await callback.answer("Нет юзеров или акков", show_alert=True)
     await callback.message.answer("Текст рассылки:")
     await state.set_state(States.waiting_spam_text)
     await callback.answer()
@@ -376,16 +312,16 @@ async def spam_start(callback: types.CallbackQuery, state: FSMContext):
 @dp.message(States.waiting_spam_text)
 async def do_spam(message: types.Message, state: FSMContext):
     text = message.text
-    await message.answer("⏳ Рассылка...")
+    await message.answer("Рассылка...")
     acc_list = list(accounts.items())
     idx = 0
     for u in parsed_users:
         name, client = acc_list[idx % len(acc_list)]
         try:
             await client.send_message(u, text)
-            await message.answer(f"✅ @{u} <- {name}")
+            await message.answer(f"@{u} <- {name}")
         except Exception as e:
-            await message.answer(f"❌ @{u}: {e}")
+            await message.answer(f"@{u}: {e}")
         idx += 1
         await asyncio.sleep(5)
     await send_menu(message.chat.id, "Готово.", reply_markup=main_menu())
@@ -393,8 +329,9 @@ async def do_spam(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "check_spam")
 async def check_spam(callback: types.CallbackQuery):
-    if not accounts: return await callback.message.answer("Нет акков.")
-    await callback.message.answer("⏳ Проверка...")
+    if not accounts:
+        return await callback.message.answer("Нет акков.")
+    await callback.message.answer("Проверка...")
     for name, client in accounts.items():
         try:
             sp = await client.get_entity('SpamBot')
@@ -402,11 +339,11 @@ async def check_spam(callback: types.CallbackQuery):
             await asyncio.sleep(2)
             msg = (await client.get_messages(sp, limit=1))[0].text
             if "Good news" in msg or "не заблокирован" in msg.lower():
-                await callback.message.answer(f"✅ {name}: чист")
+                await callback.message.answer(f"{name}: чист")
             else:
-                await callback.message.answer(f"⚠️ {name}: {msg[:100]}")
+                await callback.message.answer(f"{name}: {msg[:100]}")
         except Exception as e:
-            await callback.message.answer(f"❌ {name}: {e}")
+            await callback.message.answer(f"{name}: {e}")
         await asyncio.sleep(5)
     await callback.answer()
 

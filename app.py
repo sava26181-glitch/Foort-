@@ -2,6 +2,7 @@ import os
 import asyncio
 import logging
 import io
+import random
 import psycopg2
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
@@ -16,6 +17,7 @@ from telethon.sessions import StringSession, SQLiteSession
 from telethon.tl.types import User
 from telethon.tl.functions.channels import GetParticipantsRequest
 from telethon.tl.types import ChannelParticipantsAdmins
+from telethon.errors import FloodWaitError
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -39,6 +41,7 @@ os.makedirs(SESSIONS_DIR, exist_ok=True)
 
 accounts = {}
 parsed_users = set()
+account_stats = {}  # {name: sent_count}
 main_client = None
 LOGO_BYTES = None
 
@@ -70,10 +73,16 @@ def init_db():
                 created_at TIMESTAMP DEFAULT NOW()
             )
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS stats (
+                account_name TEXT PRIMARY KEY,
+                sent_count INTEGER DEFAULT 0
+            )
+        """)
         conn.commit()
         cur.close()
         conn.close()
-        print("[DB] Таблица sessions готова.")
+        print("[DB] Таблицы готовы.")
     except Exception as e:
         print(f"[DB] Ошибка: {e}")
 
@@ -99,6 +108,7 @@ def db_delete_session(account_name):
         conn = get_db()
         cur = conn.cursor()
         cur.execute("DELETE FROM sessions WHERE account_name = %s", (account_name,))
+        cur.execute("DELETE FROM stats WHERE account_name = %s", (account_name,))
         conn.commit()
         cur.close()
         conn.close()
@@ -117,6 +127,34 @@ def db_load_sessions():
         return rows
     except:
         return []
+
+def db_update_stats(account_name, count):
+    if not DATABASE_URL: return
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO stats (account_name, sent_count) VALUES (%s, %s)
+            ON CONFLICT (account_name) DO UPDATE SET sent_count = stats.sent_count + EXCLUDED.sent_count
+        """, (account_name, count))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f"[DB] Ошибка статистики: {e}")
+
+def db_load_stats():
+    if not DATABASE_URL: return {}
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT account_name, sent_count FROM stats")
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+        return {name: count for name, count in rows}
+    except:
+        return {}
 
 # --- ЛОГО ---
 async def download_logo():
@@ -198,7 +236,7 @@ async def auth_phone(message: types.Message, state: FSMContext):
             main_code_hash=sent.phone_code_hash,
             main_session=session_str
         )
-        await message.answer("Код отправлен. Введи его (если пришёл в TG — прибавь 10000):")
+        await message.answer("Код отправлен. Введи (если в TG — прибавь 10000):")
         await state.set_state(States.waiting_main_code)
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
@@ -263,7 +301,6 @@ async def get_main_session(callback: types.CallbackQuery):
     await callback.message.answer(f"<code>{s}</code>", parse_mode="HTML")
     await callback.answer()
 
-# --- RESET MAIN PARSER ---
 @dp.callback_query(F.data == "reset_main")
 async def reset_main(callback: types.CallbackQuery, state: FSMContext):
     global main_client
@@ -272,14 +309,14 @@ async def reset_main(callback: types.CallbackQuery, state: FSMContext):
         except: pass
     main_client = None
     await asyncio.to_thread(db_delete_session, "main_parser")
-    await callback.message.answer("Основной парсер сброшен. Введи новый номер (+7999...):")
+    await callback.message.answer("Парсер сброшен. Введи номер:")
     await state.set_state(States.waiting_main_phone)
     await callback.answer()
 
 # --- FARM ACCOUNT AUTH ---
 @dp.callback_query(F.data == "add_acc")
 async def add_acc_start(callback: types.CallbackQuery, state: FSMContext):
-    await callback.message.answer("Введи номер телефона аккаунта (+7999...):")
+    await callback.message.answer("Введи номер аккаунта (+7999...):")
     await state.set_state(States.waiting_farm_phone)
     await callback.answer()
 
@@ -294,10 +331,10 @@ async def farm_phone(message: types.Message, state: FSMContext):
         await state.update_data(farm_code_hash=sent.phone_code_hash)
         await state.update_data(farm_temp_session=StringSession.save(temp_client.session))
         await temp_client.disconnect()
-        await message.answer("Код отправлен. Введи (если пришёл в TG — прибавь 10000):")
+        await message.answer("Код отправлен. Введи (если в TG — прибавь 10000):")
         await state.set_state(States.waiting_farm_code)
     except Exception as e:
-        await message.answer(f"Ошибка отправки кода: {e}")
+        await message.answer(f"Ошибка: {e}")
         await state.clear()
 
 @dp.message(States.waiting_farm_code)
@@ -318,7 +355,7 @@ async def farm_code(message: types.Message, state: FSMContext):
         new_sess = StringSession.save(client.session)
         await state.update_data(farm_new_session=new_sess)
         await state.update_data(farm_client_obj=client)
-        await message.answer("Имя для аккаунта (латиница, без пробелов):")
+        await message.answer("Имя аккаунта (латиница):")
         await state.set_state(States.waiting_farm_name)
     except Exception as e:
         if "password" in str(e).lower() or "Two-step" in str(e):
@@ -339,10 +376,10 @@ async def farm_pass(message: types.Message, state: FSMContext):
         new_sess = StringSession.save(client.session)
         await state.update_data(farm_new_session=new_sess)
         await state.update_data(farm_client_obj=client)
-        await message.answer("Имя для аккаунта:")
+        await message.answer("Имя аккаунта:")
         await state.set_state(States.waiting_farm_name)
     except Exception as e:
-        await message.answer(f"Ошибка пароля: {e}")
+        await message.answer(f"Ошибка: {e}")
         await state.clear()
 
 @dp.message(States.waiting_farm_name)
@@ -352,16 +389,16 @@ async def farm_name(message: types.Message, state: FSMContext):
     new_sess = data.get('farm_new_session')
     client = data.get('farm_client_obj')
     if not new_sess or not client:
-        await message.answer("Сессия потерялась. Начни заново.")
+        await message.answer("Сессия потерялась.")
         await state.clear()
         return
     accounts[name] = client
     asyncio.create_task(asyncio.to_thread(db_save_session, name, new_sess))
-    await send_menu(message.chat.id, f"Аккаунт <b>{name}</b> добавлен в ферму и БД.",
+    await send_menu(message.chat.id, f"Аккаунт <b>{name}</b> добавлен.",
                     reply_markup=main_menu(), message_to_delete=message)
     await state.clear()
 
-# --- DELETE FARM ACCOUNT ---
+# --- DELETE ACCOUNT ---
 @dp.callback_query(F.data == "del_acc_list")
 async def del_acc_list(callback: types.CallbackQuery):
     if not accounts:
@@ -372,7 +409,7 @@ async def del_acc_list(callback: types.CallbackQuery):
         b.button(text=f"Удалить {name}", callback_data=f"del_acc_{name}", style="danger")
     b.button(text="Назад", callback_data="back_menu", style="primary")
     b.adjust(1)
-    await send_menu(callback.message.chat.id, "Выбери аккаунт для удаления:",
+    await send_menu(callback.message.chat.id, "Выбери аккаунт:",
                     reply_markup=b.as_markup(), message_to_delete=callback.message)
     await callback.answer()
 
@@ -380,8 +417,7 @@ async def del_acc_list(callback: types.CallbackQuery):
 async def del_acc_do(callback: types.CallbackQuery):
     name = callback.data.split("del_acc_", 1)[1]
     if name not in accounts:
-        await callback.answer("Не найден", show_alert=True)
-        return
+        return await callback.answer("Не найден", show_alert=True)
     try:
         client = accounts.pop(name)
         try: await client.disconnect()
@@ -440,7 +476,12 @@ async def handle_session(message: types.Message):
 # --- OTHER ---
 @dp.callback_query(F.data == "list_acc")
 async def list_acc(callback: types.CallbackQuery):
-    txt = "Аккаунты:\n" + "\n".join(f"- {n}" for n in accounts) if accounts else "Нет."
+    stats = db_load_stats()
+    lines = []
+    for n in accounts:
+        sent = stats.get(n, 0)
+        lines.append(f"- {n} (отправлено: {sent})")
+    txt = "Аккаунты:\n" + "\n".join(lines) if lines else "Нет."
     await send_menu(callback.message.chat.id, txt, reply_markup=main_menu(), message_to_delete=callback.message)
     await callback.answer()
 
@@ -488,6 +529,7 @@ async def do_parse(message: types.Message, state: FSMContext):
         await message.answer(f"Ошибка: {e}")
     await state.clear()
 
+# --- SPAM (с распределением и FloodWait) ---
 @dp.callback_query(F.data == "start_spam")
 async def spam_start(callback: types.CallbackQuery, state: FSMContext):
     if not parsed_users or not accounts:
@@ -500,18 +542,59 @@ async def spam_start(callback: types.CallbackQuery, state: FSMContext):
 async def do_spam(message: types.Message, state: FSMContext):
     text = message.text
     await message.answer("Рассылка...")
+
     acc_list = list(accounts.items())
-    idx = 0
-    for u in parsed_users:
-        name, client = acc_list[idx % len(acc_list)]
-        try:
-            await client.send_message(u, text)
-            await message.answer(f"@{u} <- {name}")
-        except Exception as e:
-            await message.answer(f"@{u}: {e}")
-        idx += 1
-        await asyncio.sleep(5)
-    await send_menu(message.chat.id, "Готово.", reply_markup=main_menu())
+    users_list = list(parsed_users)
+    if not acc_list or not users_list:
+        await message.answer("Нет аккаунтов или юзеров.")
+        await state.clear()
+        return
+
+    acc_count = len(acc_list)
+    user_count = len(users_list)
+    chunk_size = (user_count + acc_count - 1) // acc_count
+
+    async def send_from_account(acc_name, client, users_chunk):
+        sent = 0
+        for u in users_chunk:
+            try:
+                await client.send_message(u, text)
+                sent += 1
+                await message.answer(f"@{u} <- {acc_name}")
+            except FloodWaitError as e:
+                wait = e.seconds + 10
+                await message.answer(f"{acc_name}: FloodWait {wait}с. Жду...")
+                await asyncio.sleep(wait)
+                try:
+                    await client.send_message(u, text)
+                    sent += 1
+                    await message.answer(f"@{u} <- {acc_name} (retry)")
+                except Exception as e2:
+                    await message.answer(f"@{u} <- {acc_name}: {e2}")
+            except Exception as e:
+                await message.answer(f"@{u} <- {acc_name}: {e}")
+            # рандомная пауза 8-18 сек
+            await asyncio.sleep(random.randint(8, 18))
+        return sent
+
+    tasks = []
+    for i, (acc_name, client) in enumerate(acc_list):
+        start = i * chunk_size
+        end = start + chunk_size
+        chunk = users_list[start:end]
+        if chunk:
+            tasks.append(send_from_account(acc_name, client, chunk))
+
+    results = await asyncio.gather(*tasks)
+    total = sum(results)
+
+    # обновляем статистику в БД
+    for (acc_name, _), sent in zip(acc_list, results):
+        if sent > 0:
+            asyncio.create_task(asyncio.to_thread(db_update_stats, acc_name, sent))
+
+    await send_menu(message.chat.id, f"Рассылка завершена. Отправлено: {total} / {user_count}.",
+                    reply_markup=main_menu())
     await state.clear()
 
 @dp.callback_query(F.data == "check_spam")

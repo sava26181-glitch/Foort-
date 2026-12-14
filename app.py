@@ -1,6 +1,7 @@
 import os
 import asyncio
 import logging
+import io
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart
@@ -77,10 +78,16 @@ async def send_menu(chat_id, text, reply_markup=None, message_to_delete=None):
     return await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
 # --- ЗАГРУЗКА СЕССИЙ ---
-async def load_account(account_name):
-    session_path = os.path.join(SESSIONS_DIR, f"{account_name}.session")
-    if not os.path.exists(session_path): return None
-    client = TelegramClient(session_path, API_ID, API_HASH)
+async def load_account(account_name, session_string=None):
+    if session_string:
+        # Если передана строка StringSession
+        client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
+    else:
+        # Если грузим из файла
+        session_path = os.path.join(SESSIONS_DIR, f"{account_name}.session")
+        if not os.path.exists(session_path): return None
+        client = TelegramClient(session_path, API_ID, API_HASH)
+        
     await client.connect()
     if await client.is_user_authorized():
         accounts[account_name] = client
@@ -180,34 +187,46 @@ async def get_main_session(callback: types.CallbackQuery):
         await callback.message.answer("Основной аккаунт не авторизован.")
         return
 
-    session_path = os.path.join(SESSIONS_DIR, "main_parser.session")
-    if os.path.exists(session_path):
-        with open(session_path, "rb") as f:
-            await bot.send_document(
-                callback.message.chat.id, 
-                types.InputFile(f, filename="main_parser.session"),
-                caption="Сессия основного аккаунта. Сохрани файл!"
-            )
+    session_string = main_client.session.save()
+    
+    # Если строка не слишком длинная, шлем текстом
+    if len(session_string) < 4000:
+        text = (
+            "<b>Твоя сессия (StringSession):</b>\n\n"
+            f"<code>{session_string}</code>\n\n"
+            "Скопируй эту строку и сохрани. Для восстановления перешли ее боту."
+        )
+        await callback.message.answer(text, parse_mode="HTML")
     else:
-        await callback.message.answer("Файл сессии не найден. Попробуй авторизоваться заново через /start.")
+        # Если длинная, шлем файлом
+        file = types.InputFile(io.BytesIO(session_string.encode()), filename="main_session.txt")
+        await callback.message.answer_document(file, caption="Твоя сессия. Сохрани файл.")
+        
     await callback.answer()
 
-# --- ЛОВЛЯ .SESSION ФАЙЛОВ ---
+# --- ЛОВЛЯ .SESSION ФАЙЛОВ И СТРОК ---
 @dp.message(F.document)
 async def handle_session_file(message: types.Message):
     if message.from_user.id != ADMIN_ID: return
     
     doc = message.document
-    if not doc.file_name.endswith('.session'):
-        await message.answer("Пожалуйста, отправь файл с расширением <b>.session</b>.")
+    if not doc.file_name.endswith('.session') and not doc.file_name.endswith('.txt'):
+        await message.answer("Пожалуйста, отправь файл с расширением <b>.session</b> или <b>.txt</b>.")
         return
 
-    name = doc.file_name.replace(".session", "")
+    name = doc.file_name.rsplit('.', 1)[0]
     
     path = os.path.join(SESSIONS_DIR, doc.file_name)
     await message.download(destination=path)
     
-    client = await load_account(name)
+    # Если это txt (StringSession), читаем и логинимся
+    if doc.file_name.endswith('.txt'):
+        with open(path, 'r') as f:
+            session_str = f.read().strip()
+        client = await load_account(name, session_string=session_str)
+    else:
+        client = await load_account(name)
+        
     if client:
         await message.answer(f"✅ Аккаунт <b>{name}</b> успешно добавлен в ферму и готов к работе!")
     else:

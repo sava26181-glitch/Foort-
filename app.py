@@ -11,6 +11,8 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import User
+from telethon.tl.functions.channels import GetParticipantsRequest
+from telethon.tl.types import ChannelParticipantsAdmins
 from tdata_reader import read_tdata
 
 # --- НАСТРОЙКИ ---
@@ -18,7 +20,6 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
 API_ID = int(os.getenv("API_ID"))
 API_HASH = os.getenv("API_HASH")
-# MAIN_PHONE больше не нужен
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
@@ -31,11 +32,12 @@ accounts = {}
 parsed_users = set()
 main_client = None
 main_phone = None
-main_code = None
+main_code_hash = None
 
 class States(StatesGroup):
     waiting_main_phone = State()
     waiting_main_code = State()
+    waiting_main_password = State()
     waiting_name = State()
     waiting_file = State()
     waiting_chat_link = State()
@@ -103,7 +105,20 @@ async def start_cmd(message: types.Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID: return
     
     global main_client
-    if main_client and await main_client.is_user_authorized():
+    
+    # Если клиент не создан, создаем
+    if main_client is None:
+        main_client = TelegramClient('main_parser', API_ID, API_HASH)
+    
+    # Подключаемся, если не подключены
+    if not main_client.is_connected():
+        try:
+            await main_client.connect()
+        except Exception as e:
+            await message.answer(f"Ошибка подключения к Telegram: {e}")
+            return
+
+    if await main_client.is_user_authorized():
         await message.answer("Меню управления фермой:", reply_markup=main_menu())
     else:
         await message.answer("Для работы нужен основной аккаунт-парсер.\nВведи номер телефона в формате +79991234567:")
@@ -111,20 +126,18 @@ async def start_cmd(message: types.Message, state: FSMContext):
 
 @dp.message(States.waiting_main_phone)
 async def auth_phone(message: types.Message, state: FSMContext):
-    global main_phone, main_client
+    global main_phone, main_code_hash, main_client
     main_phone = message.text.strip()
     
     try:
-        main_client = TelegramClient('main_parser', API_ID, API_HASH)
-        await main_client.connect()
-        
-        if not await main_client.is_user_authorized():
-            await main_client.send_code_request(main_phone)
-            await message.answer("Код отправлен. Введи его сюда (можно с пробелом, если пришел так):")
-            await state.set_state(States.waiting_main_code)
-        else:
-            await message.answer("Аккаунт уже авторизован!", reply_markup=main_menu())
-            await state.clear()
+        # Проверяем подключение перед отправкой кода
+        if not main_client.is_connected():
+            await main_client.connect()
+            
+        sent_code = await main_client.send_code_request(main_phone)
+        main_code_hash = sent_code.phone_code_hash
+        await message.answer("Код отправлен. Введи его сюда (можно с пробелом, если пришел так):")
+        await state.set_state(States.waiting_main_code)
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
         await state.clear()
@@ -135,16 +148,32 @@ async def auth_code(message: types.Message, state: FSMContext):
     code = message.text.replace(" ", "")
     
     try:
-        await main_client.sign_in(main_phone, code)
+        if not main_client.is_connected():
+            await main_client.connect()
+            
+        await main_client.sign_in(main_phone, code, phone_code_hash=main_code_hash)
         await message.answer("✅ Аккаунт-парсер авторизован!", reply_markup=main_menu())
         await state.clear()
     except Exception as e:
         if "Two-step verification" in str(e) or "password" in str(e).lower():
             await message.answer("Включена двухфакторка. Введи облачный пароль:")
-            # Тут нужен стейт для пароля, но для простоты можно добавить позже
+            await state.set_state(States.waiting_main_password)
         else:
             await message.answer(f"Ошибка: {e}")
             await state.clear()
+
+@dp.message(States.waiting_main_password)
+async def auth_password(message: types.Message, state: FSMContext):
+    global main_client
+    password = message.text
+    
+    try:
+        await main_client.sign_in(password=password)
+        await message.answer("✅ Аккаунт-парсер авторизован!", reply_markup=main_menu())
+        await state.clear()
+    except Exception as e:
+        await message.answer(f"Ошибка пароля: {e}")
+        await state.clear()
 
 # --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
 @dp.callback_query(F.data == "upload_acc")
@@ -232,8 +261,15 @@ async def process_limit(message: types.Message, state: FSMContext):
         
         admins = set()
         try:
-            async for user in main_client.iter_participants(entity, filter=ChannelParticipantsAdmins):
-                admins.add(user.id)
+            result = await main_client(GetParticipantsRequest(
+                channel=entity,
+                filter=ChannelParticipantsAdmins(),
+                offset=0,
+                limit=100,
+                hash=0
+            ))
+            for participant in result.users:
+                admins.add(participant.id)
         except:
             pass
 
@@ -298,8 +334,13 @@ async def main():
     global main_client
     
     main_client = TelegramClient('main_parser', API_ID, API_HASH)
-    await main_client.connect()
-    
+    # Подключаемся при старте, чтобы не было ошибки disconnected
+    try:
+        await main_client.connect()
+        print("Основной клиент подключен к серверам Telegram.")
+    except Exception as e:
+        print(f"Ошибка подключения основного клиента: {e}")
+
     if await main_client.is_user_authorized():
         print("Основной аккаунт уже авторизован.")
     else:

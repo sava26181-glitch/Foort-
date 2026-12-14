@@ -19,10 +19,10 @@ from telethon.tl.types import ChannelParticipantsAdmins
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID"))
-API_ID = int(os.getenv("API_ID"))
-API_HASH = os.getenv("API_HASH")
-DATABASE_URL = os.getenv("DATABASE_URL")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+API_ID = int(os.getenv("API_ID", "0"))
+API_HASH = os.getenv("API_HASH", "")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 
 WEBHOOK_HOST = os.getenv("RENDER_EXTERNAL_URL", "https://твой-сайт.onrender.com")
 WEBHOOK_PATH = "/webhook"
@@ -52,13 +52,13 @@ class States(StatesGroup):
     waiting_limit = State()
     waiting_spam_text = State()
 
-# --- БАЗА ДАННЫХ (PostgreSQL) ---
+# --- БАЗА ДАННЫХ ---
 def get_db():
-    return psycopg2.connect(DATABASE_URL)
+    return psycopg2.connect(DATABASE_URL, connect_timeout=5)
 
 def init_db():
     if not DATABASE_URL:
-        print("[DB] DATABASE_URL не задан, работаем без БД.")
+        print("[DB] DATABASE_URL не задан.")
         return
     try:
         conn = get_db()
@@ -108,7 +108,7 @@ def db_load_sessions():
         print(f"[DB] Ошибка загрузки: {e}")
         return []
 
-# --- ЗАГРУЗКА КАРТИНКИ ---
+# --- ЛОГОТИП ---
 async def download_logo():
     global LOGO_BYTES
     import aiohttp
@@ -120,22 +120,19 @@ async def download_logo():
         except Exception as e:
             logging.error(f"Ошибка загрузки лого: {e}")
 
-# --- ОТПРАВКА С КАРТИНКОЙ ---
 async def send_menu(chat_id, text, reply_markup=None, message_to_delete=None):
     if message_to_delete:
         try: await message_to_delete.delete()
         except: pass
-    
     if LOGO_BYTES:
         photo = BufferedInputFile(LOGO_BYTES, filename="logo.jpg")
         try:
             return await bot.send_photo(chat_id, photo, caption=text, reply_markup=reply_markup, parse_mode="HTML")
         except Exception as e:
             logging.error(f"Ошибка фото: {e}")
-            
     return await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
-# --- ЗАГРУЗКА СЕССИЙ ---
+# --- СЕССИИ ---
 async def load_account(account_name, session_string):
     client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
     await client.connect()
@@ -145,7 +142,7 @@ async def load_account(account_name, session_string):
     await client.disconnect()
     return None
 
-# --- КЛАВИАТУРЫ ---
+# --- КЛАВИАТУРА ---
 def main_menu():
     builder = InlineKeyboardBuilder()
     builder.button(text="Получить мою сессию (main)", callback_data="get_main_session", style="primary")
@@ -157,7 +154,7 @@ def main_menu():
     builder.adjust(1)
     return builder.as_markup()
 
-# --- АВТОРИЗАЦИЯ ОСНОВНОГО ---
+# --- АВТОРИЗАЦИЯ ---
 @dp.message(CommandStart())
 async def start_cmd(message: types.Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID: return
@@ -183,11 +180,9 @@ async def start_cmd(message: types.Message, state: FSMContext):
 async def auth_phone(message: types.Message, state: FSMContext):
     global main_phone, main_code_hash, main_client
     main_phone = message.text.strip()
-    
     try:
         if not main_client.is_connected():
             await main_client.connect()
-            
         sent_code = await main_client.send_code_request(main_phone)
         main_code_hash = sent_code.phone_code_hash
         await message.answer("Код отправлен. Введи его сюда:")
@@ -200,14 +195,13 @@ async def auth_phone(message: types.Message, state: FSMContext):
 async def auth_code(message: types.Message, state: FSMContext):
     global main_client
     code = message.text.replace(" ", "")
-    
     try:
         if not main_client.is_connected():
             await main_client.connect()
-            
         await main_client.sign_in(main_phone, code, phone_code_hash=main_code_hash)
-        db_save_session("main_parser", main_client.session.save())
-        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nСессия сохранена в БД.", reply_markup=main_menu(), message_to_delete=message)
+        sess_str = StringSession.save(main_client.session)
+        asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", sess_str))
+        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nСессия сохраняется в БД.", reply_markup=main_menu(), message_to_delete=message)
         await state.clear()
     except Exception as e:
         if "Two-step verification" in str(e) or "password" in str(e).lower():
@@ -221,26 +215,24 @@ async def auth_code(message: types.Message, state: FSMContext):
 async def auth_password(message: types.Message, state: FSMContext):
     global main_client
     password = message.text
-    
     try:
         await main_client.sign_in(password=password)
-        db_save_session("main_parser", main_client.session.save())
-        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nСессия сохранена в БД.", reply_markup=main_menu(), message_to_delete=message)
+        sess_str = StringSession.save(main_client.session)
+        asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", sess_str))
+        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nСессия сохраняется в БД.", reply_markup=main_menu(), message_to_delete=message)
         await state.clear()
     except Exception as e:
         await message.answer(f"Ошибка пароля: {e}")
         await state.clear()
 
-# --- КНОПКА ПОЛУЧИТЬ СЕССИЮ ---
+# --- КНОПКА СЕССИИ ---
 @dp.callback_query(F.data == "get_main_session")
 async def get_main_session(callback: types.CallbackQuery):
     global main_client
     if not main_client or not await main_client.is_user_authorized():
         await callback.message.answer("Основной аккаунт не авторизован.")
         return
-
-    session_string = main_client.session.save()
-    
+    session_string = StringSession.save(main_client.session)
     if len(session_string) < 4000:
         text = (
             "<b>Твоя сессия (StringSession):</b>\n\n"
@@ -251,24 +243,20 @@ async def get_main_session(callback: types.CallbackQuery):
     else:
         file = types.InputFile(io.BytesIO(session_string.encode()), filename="main_session.txt")
         await callback.message.answer_document(file, caption="Твоя сессия. Сохрани файл.")
-        
     await callback.answer()
 
-# --- ЛОВЛЯ .SESSION ФАЙЛОВ ---
+# --- ЛОВЛЯ СЕССИЙ ---
 @dp.message(F.document)
 async def handle_session_file(message: types.Message):
     if message.from_user.id != ADMIN_ID: return
-    
     doc = message.document
     if not (doc.file_name.endswith('.session') or doc.file_name.endswith('.txt')):
         await message.answer("Пожалуйста, отправь файл <b>.session</b> или <b>.txt</b>.")
         return
-
     name = doc.file_name.rsplit('.', 1)[0]
-    
+    await message.answer(f"⏳ Скачиваю файл <b>{doc.file_name}</b> и проверяю сессию...")
     path = os.path.join(SESSIONS_DIR, doc.file_name)
     await message.download(destination=path)
-    
     try:
         if doc.file_name.endswith('.txt'):
             with open(path, 'r') as f:
@@ -276,24 +264,19 @@ async def handle_session_file(message: types.Message):
             client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
         else:
             client = TelegramClient(path, API_ID, API_HASH)
-            
         await client.connect()
-        
         if not await client.is_user_authorized():
             await client.disconnect()
             await message.answer(f"❌ Сессия {name} не авторизована (битая или истекла).")
             return
-            
-        session_str = client.session.save()
-        db_save_session(name, session_str)
-        
+        session_str = StringSession.save(client.session)
         accounts[name] = client
+        asyncio.create_task(asyncio.to_thread(db_save_session, name, session_str))
         await message.answer(f"✅ Аккаунт <b>{name}</b> добавлен в ферму и сохранен в БД!")
-        
     except Exception as e:
         await message.answer(f"❌ Ошибка загрузки {name}: {e}")
 
-# --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
+# --- КНОПКИ МЕНЮ ---
 @dp.callback_query(F.data == "list_acc")
 async def list_accs(callback: types.CallbackQuery):
     if not accounts:
@@ -338,16 +321,12 @@ async def process_limit(message: types.Message, state: FSMContext):
     except:
         await message.answer("Введи число.")
         return
-    
     data = await state.get_data()
     link = data.get('chat_link')
-    
     await message.answer(f"Сканирую последние {limit} сообщений...")
     parsed_users.clear()
-    
     try:
         entity = await main_client.get_entity(link)
-        
         admins = set()
         try:
             result = await main_client(GetParticipantsRequest(
@@ -361,25 +340,20 @@ async def process_limit(message: types.Message, state: FSMContext):
                 admins.add(participant.id)
         except:
             pass
-
         count = 0
         async for msg in main_client.iter_messages(entity, limit=limit):
             if not msg.sender_id: continue
             if msg.sender_id in admins: continue
-                
             sender = await msg.get_sender()
             if isinstance(sender, User) and not sender.bot and not sender.deleted:
                 if sender.username:
                     parsed_users.add(sender.username)
-            
             count += 1
             if count % 100 == 0:
                 await message.answer(f"Обработано {count} сообщений...")
-
         await send_menu(message.chat.id, f"✅ Парсинг завершен.\nСобрано: {len(parsed_users)}", reply_markup=main_menu(), message_to_delete=message)
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
-    
     await state.clear()
 
 @dp.callback_query(F.data == "start_spam")
@@ -390,7 +364,6 @@ async def ask_spam_text(callback: types.CallbackQuery, state: FSMContext):
     if not accounts:
         await callback.message.answer("Нет аккаунтов для рассылки.")
         return
-    
     await callback.message.answer(f"Введи текст рассылки для {len(parsed_users)} юзеров:")
     await state.set_state(States.waiting_spam_text)
     await callback.answer()
@@ -399,10 +372,8 @@ async def ask_spam_text(callback: types.CallbackQuery, state: FSMContext):
 async def do_spam(message: types.Message, state: FSMContext):
     text = message.text
     await message.answer("Рассылка запущена...")
-    
     acc_list = list(accounts.items())
     acc_index = 0
-    
     for username in parsed_users:
         acc_name, client = acc_list[acc_index]
         try:
@@ -410,10 +381,8 @@ async def do_spam(message: types.Message, state: FSMContext):
             await message.answer(f"✅ @{username} <- {acc_name}")
         except Exception as e:
             await message.answer(f"❌ @{username} ошибка: {e}")
-        
         acc_index = (acc_index + 1) % len(acc_list)
         await asyncio.sleep(5)
-    
     await send_menu(message.chat.id, "Рассылка завершена.", reply_markup=main_menu(), message_to_delete=message)
     await state.clear()
 
@@ -422,9 +391,7 @@ async def check_spam(callback: types.CallbackQuery):
     if not accounts:
         await callback.message.answer("Нет аккаунтов для проверки.")
         return
-    
     await callback.message.answer("Проверяю аккаунты на спамблок...")
-    
     for name, client in accounts.items():
         try:
             spambot = await client.get_entity('SpamBot')
@@ -432,7 +399,6 @@ async def check_spam(callback: types.CallbackQuery):
             await asyncio.sleep(2)
             msgs = await client.get_messages(spambot, limit=1)
             status = msgs[0].text if msgs else "Нет ответа"
-            
             if "Good news" in status or "не заблокирован" in status.lower():
                 await callback.message.answer(f"✅ {name}: чист")
             elif "limited" in status.lower() or "ограничен" in status.lower():
@@ -449,11 +415,8 @@ async def on_startup(bot: Bot):
     await bot.set_webhook(WEBHOOK_URL)
     await download_logo()
     print(f"Webhook установлен: {WEBHOOK_URL}")
-
     init_db()
-
-    # Загружаем сессии из БД
-    rows = db_load_sessions()
+    rows = await asyncio.to_thread(db_load_sessions)
     for name, sess_str in rows:
         if name == "main_parser":
             global main_client
@@ -461,7 +424,7 @@ async def on_startup(bot: Bot):
             await main_client.connect()
             print(f"[DB] Основной аккаунт загружен из БД.")
         else:
-            await load_account(name, session_string=sess_str)
+            await load_account(name, sess_str)
             print(f"[DB] Загружен аккаунт: {name}")
 
 async def on_shutdown(bot: Bot):
@@ -472,17 +435,14 @@ async def on_shutdown(bot: Bot):
 async def main():
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
-
     app = web.Application()
     webhook_requests_handler = SimpleRequestHandler(dispatcher=dp, bot=bot)
     webhook_requests_handler.register(app, path=WEBHOOK_PATH)
     setup_application(app, dp, bot=bot)
-
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080)))
     await site.start()
-
     print(f"Сервер запущен на порту {os.getenv('PORT', 8080)}")
     await asyncio.Event().wait()
 

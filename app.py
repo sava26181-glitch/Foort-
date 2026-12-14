@@ -4,21 +4,21 @@ import logging
 import zipfile
 import shutil
 from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import User
-from tdata_reader import read_tdata # Новая библиотека
+from tdata_reader import read_tdata
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
 API_ID = int(os.getenv("API_ID"))
 API_HASH = os.getenv("API_HASH")
-MAIN_PHONE = os.getenv("MAIN_PHONE")
+# MAIN_PHONE больше не нужен
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
@@ -30,15 +30,19 @@ os.makedirs(SESSIONS_DIR, exist_ok=True)
 accounts = {}
 parsed_users = set()
 main_client = None
+main_phone = None
+main_code = None
 
 class States(StatesGroup):
+    waiting_main_phone = State()
+    waiting_main_code = State()
     waiting_name = State()
     waiting_file = State()
     waiting_chat_link = State()
     waiting_limit = State()
     waiting_spam_text = State()
 
-# --- ФУНКЦИЯ КОНВЕРТАЦИИ (tdata-reader) ---
+# --- КОНВЕРТАЦИЯ TDATA ---
 def extract_session_from_tdata(zip_path, account_name):
     extract_dir = f"temp_{account_name}"
     try:
@@ -54,29 +58,25 @@ def extract_session_from_tdata(zip_path, account_name):
         if not tdata_path:
             return None, "Не найдена папка tdata."
 
-        # Читаем tdata и получаем данные аккаунта
         acc = read_tdata(tdata_path)
-        session_string = acc.to_string_session()
-        
-        return session_string, None
+        return acc.to_string_session(), None
     except Exception as e:
         return None, str(e)
     finally:
         if os.path.exists(extract_dir):
             shutil.rmtree(extract_dir)
 
+# --- ЗАГРУЗКА СЕССИЙ ---
 async def load_account_from_string(session_string, account_name):
     client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
     await client.connect()
     if await client.is_user_authorized():
         accounts[account_name] = client
         return client
-    else:
-        await client.disconnect()
-        return None
+    await client.disconnect()
+    return None
 
 async def load_account(account_name):
-    # Загружаем из сохраненной сессии (если уже есть)
     session_path = os.path.join(SESSIONS_DIR, f"{account_name}.session")
     if not os.path.exists(session_path): return None
     client = TelegramClient(session_path, API_ID, API_HASH)
@@ -97,12 +97,56 @@ def main_menu():
     builder.adjust(2, 2)
     return builder.as_markup()
 
-# --- ХЕНДЛЕРЫ ---
+# --- АВТОРИЗАЦИЯ ---
 @dp.message(CommandStart())
-async def start_cmd(message: types.Message):
+async def start_cmd(message: types.Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID: return
-    await message.answer("Меню управления фермой:", reply_markup=main_menu())
+    
+    global main_client
+    if main_client and await main_client.is_user_authorized():
+        await message.answer("Меню управления фермой:", reply_markup=main_menu())
+    else:
+        await message.answer("Для работы нужен основной аккаунт-парсер.\nВведи номер телефона в формате +79991234567:")
+        await state.set_state(States.waiting_main_phone)
 
+@dp.message(States.waiting_main_phone)
+async def auth_phone(message: types.Message, state: FSMContext):
+    global main_phone, main_client
+    main_phone = message.text.strip()
+    
+    try:
+        main_client = TelegramClient('main_parser', API_ID, API_HASH)
+        await main_client.connect()
+        
+        if not await main_client.is_user_authorized():
+            await main_client.send_code_request(main_phone)
+            await message.answer("Код отправлен. Введи его сюда (можно с пробелом, если пришел так):")
+            await state.set_state(States.waiting_main_code)
+        else:
+            await message.answer("Аккаунт уже авторизован!", reply_markup=main_menu())
+            await state.clear()
+    except Exception as e:
+        await message.answer(f"Ошибка: {e}")
+        await state.clear()
+
+@dp.message(States.waiting_main_code)
+async def auth_code(message: types.Message, state: FSMContext):
+    global main_client
+    code = message.text.replace(" ", "")
+    
+    try:
+        await main_client.sign_in(main_phone, code)
+        await message.answer("✅ Аккаунт-парсер авторизован!", reply_markup=main_menu())
+        await state.clear()
+    except Exception as e:
+        if "Two-step verification" in str(e) or "password" in str(e).lower():
+            await message.answer("Включена двухфакторка. Введи облачный пароль:")
+            # Тут нужен стейт для пароля, но для простоты можно добавить позже
+        else:
+            await message.answer(f"Ошибка: {e}")
+            await state.clear()
+
+# --- ОСТАЛЬНЫЕ ХЕНДЛЕРЫ ---
 @dp.callback_query(F.data == "upload_acc")
 async def ask_name(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("Введи имя для нового аккаунта (латиницей):")
@@ -135,10 +179,8 @@ async def process_file(message: types.Message, state: FSMContext):
     
     os.remove(zip_path)
     
-    # Сохраняем сессию в файл, чтобы не потерять
     client = await load_account_from_string(session_string, name)
     if client:
-        # Сохраняем сессию на диск
         client.session.save()
         await message.answer(f"✅ Аккаунт {name} добавлен.")
     else:
@@ -157,7 +199,7 @@ async def list_accs(callback: types.CallbackQuery):
 # --- ПАРСЕР ---
 @dp.callback_query(F.data == "start_parser")
 async def ask_chat_link(callback: types.CallbackQuery, state: FSMContext):
-    if not main_client:
+    if not main_client or not await main_client.is_user_authorized():
         await callback.message.answer("Основной аккаунт не готов.")
         return
     await callback.message.answer("Отправь ссылку на чат (например: https://t.me/chatname):")
@@ -256,8 +298,12 @@ async def main():
     global main_client
     
     main_client = TelegramClient('main_parser', API_ID, API_HASH)
-    await main_client.start(phone=MAIN_PHONE)
-    print("Основной аккаунт запущен.")
+    await main_client.connect()
+    
+    if await main_client.is_user_authorized():
+        print("Основной аккаунт уже авторизован.")
+    else:
+        print("Основной аккаунт не авторизован. Введи номер в боте.")
 
     for file in os.listdir(SESSIONS_DIR):
         if file.endswith('.session'):

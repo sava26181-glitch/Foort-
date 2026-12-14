@@ -3,11 +3,13 @@ import asyncio
 import logging
 import zipfile
 import shutil
+from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import User
@@ -20,6 +22,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
 API_ID = int(os.getenv("API_ID"))
 API_HASH = os.getenv("API_HASH")
+
+# URL для вебхука (Render подставит свой)
+WEBHOOK_HOST = os.getenv("RENDER_EXTERNAL_URL", "https://твой-сайт.onrender.com")
+WEBHOOK_PATH = "/webhook"
+WEBHOOK_URL = f"{WEBHOOK_HOST}{WEBHOOK_PATH}"
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
@@ -106,11 +113,9 @@ async def start_cmd(message: types.Message, state: FSMContext):
     
     global main_client
     
-    # Если клиент не создан, создаем
     if main_client is None:
         main_client = TelegramClient('main_parser', API_ID, API_HASH)
     
-    # Подключаемся, если не подключены
     if not main_client.is_connected():
         try:
             await main_client.connect()
@@ -130,7 +135,6 @@ async def auth_phone(message: types.Message, state: FSMContext):
     main_phone = message.text.strip()
     
     try:
-        # Проверяем подключение перед отправкой кода
         if not main_client.is_connected():
             await main_client.connect()
             
@@ -329,31 +333,51 @@ async def do_spam(message: types.Message, state: FSMContext):
     await message.answer("Рассылка завершена.")
     await state.clear()
 
-# --- ЗАПУСК ---
-async def main():
+# --- WEBHOOK ---
+async def on_startup(bot: Bot):
+    await bot.set_webhook(WEBHOOK_URL)
+    print(f"Webhook установлен: {WEBHOOK_URL}")
+
+    # Запуск клиента
     global main_client
-    
     main_client = TelegramClient('main_parser', API_ID, API_HASH)
-    # Подключаемся при старте, чтобы не было ошибки disconnected
     try:
         await main_client.connect()
-        print("Основной клиент подключен к серверам Telegram.")
+        if await main_client.is_user_authorized():
+            print("Основной аккаунт авторизован.")
+        else:
+            print("Основной аккаунт ждет ввода номера в боте.")
     except Exception as e:
-        print(f"Ошибка подключения основного клиента: {e}")
+        print(f"Ошибка подключения: {e}")
 
-    if await main_client.is_user_authorized():
-        print("Основной аккаунт уже авторизован.")
-    else:
-        print("Основной аккаунт не авторизован. Введи номер в боте.")
-
+    # Автозагрузка остальных сессий
     for file in os.listdir(SESSIONS_DIR):
         if file.endswith('.session'):
             name = file.replace('.session', '')
             await load_account(name)
-            print(f"Загружен: {name}")
 
-    print("Бот запущен...")
-    await dp.start_polling(bot)
+async def on_shutdown(bot: Bot):
+    await bot.delete_webhook()
+    if main_client:
+        await main_client.disconnect()
+
+async def main():
+    # Настройка вебхука
+    dp.startup.register(on_startup)
+    dp.shutdown.register(on_shutdown)
+
+    app = web.Application()
+    webhook_requests_handler = SimpleRequestHandler(dispatcher=dp, bot=bot)
+    webhook_requests_handler.register(app, path=WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080)))
+    await site.start()
+
+    print("Сервер запущен на порту 8080")
+    await asyncio.Event().wait()
 
 if __name__ == "__main__":
     asyncio.run(main())

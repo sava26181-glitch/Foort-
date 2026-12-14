@@ -40,8 +40,6 @@ os.makedirs(SESSIONS_DIR, exist_ok=True)
 accounts = {}
 parsed_users = set()
 main_client = None
-main_phone = None
-main_code_hash = None
 LOGO_BYTES = None
 
 class States(StatesGroup):
@@ -187,15 +185,15 @@ async def start_cmd(message: types.Message, state: FSMContext):
 
 @dp.message(States.waiting_main_phone)
 async def auth_phone(message: types.Message, state: FSMContext):
-    global main_phone, main_code_hash, main_client
-    main_phone = message.text.strip()
+    global main_client
+    phone = message.text.strip()
     try:
         if main_client is None:
             main_client = TelegramClient(StringSession(), API_ID, API_HASH)
         if not main_client.is_connected():
             await main_client.connect()
-        sent = await main_client.send_code_request(main_phone)
-        main_code_hash = sent.phone_code_hash
+        sent = await main_client.send_code_request(phone)
+        await state.update_data(main_phone=phone, main_code_hash=sent.phone_code_hash)
         await message.answer("Код:")
         await state.set_state(States.waiting_main_code)
     except Exception as e:
@@ -204,14 +202,23 @@ async def auth_phone(message: types.Message, state: FSMContext):
 
 @dp.message(States.waiting_main_code)
 async def auth_code(message: types.Message, state: FSMContext):
-    global main_client, main_phone, main_code_hash
+    global main_client
+    data = await state.get_data()
+    phone = data.get('main_phone')
+    code_hash = data.get('main_code_hash')
     code = message.text.replace(" ", "")
+    
+    if not phone or not code_hash:
+        await message.answer("Сессия входа потерялась. Начни заново через /start.")
+        await state.clear()
+        return
+    
     try:
         if main_client is None:
             main_client = TelegramClient(StringSession(), API_ID, API_HASH)
         if not main_client.is_connected():
             await main_client.connect()
-        await main_client.sign_in(main_phone, code, phone_code_hash=main_code_hash)
+        await main_client.sign_in(phone, code, phone_code_hash=code_hash)
         sess = StringSession.save(main_client.session)
         asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", sess))
         await send_menu(message.chat.id, "Авторизован.", reply_markup=main_menu(), message_to_delete=message)

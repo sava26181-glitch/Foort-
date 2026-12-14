@@ -76,16 +76,6 @@ async def send_menu(chat_id, text, reply_markup=None, message_to_delete=None):
             
     return await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
-# --- ОТПРАВКА ФАЙЛА СЕССИИ В ТГ ---
-async def send_session_file(chat_id, session_path, account_name):
-    if os.path.exists(session_path):
-        with open(session_path, "rb") as f:
-            await bot.send_document(
-                chat_id, 
-                types.InputFile(f, filename=f"{account_name}.session"),
-                caption=f"Сессия для <b>{account_name}</b>.\nСохрани файл, чтобы восстановить аккаунт после перезапуска."
-            )
-
 # --- ЗАГРУЗКА СЕССИЙ ---
 async def load_account(account_name):
     session_path = os.path.join(SESSIONS_DIR, f"{account_name}.session")
@@ -101,6 +91,7 @@ async def load_account(account_name):
 # --- КЛАВИАТУРЫ ---
 def main_menu():
     builder = InlineKeyboardBuilder()
+    builder.button(text="Получить мою сессию (main)", callback_data="get_main_session", style="primary")
     builder.button(text="Список аккаунтов", callback_data="list_acc", style="primary")
     builder.button(text="Список юзернеймов", callback_data="list_users", style="primary")
     builder.button(text="Парсер чата", callback_data="start_parser", style="primary")
@@ -158,12 +149,7 @@ async def auth_code(message: types.Message, state: FSMContext):
             await main_client.connect()
             
         await main_client.sign_in(main_phone, code, phone_code_hash=main_code_hash)
-        
-        session_path = os.path.join(SESSIONS_DIR, "main_parser.session")
-        if os.path.exists(session_path):
-            await send_session_file(message.chat.id, session_path, "main_parser")
-            
-        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!", reply_markup=main_menu(), message_to_delete=message)
+        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nНажми кнопку ниже, чтобы получить свою сессию.", reply_markup=main_menu(), message_to_delete=message)
         await state.clear()
     except Exception as e:
         if "Two-step verification" in str(e) or "password" in str(e).lower():
@@ -180,16 +166,31 @@ async def auth_password(message: types.Message, state: FSMContext):
     
     try:
         await main_client.sign_in(password=password)
-        
-        session_path = os.path.join(SESSIONS_DIR, "main_parser.session")
-        if os.path.exists(session_path):
-            await send_session_file(message.chat.id, session_path, "main_parser")
-
-        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!", reply_markup=main_menu(), message_to_delete=message)
+        await send_menu(message.chat.id, "✅ Аккаунт-парсер авторизован!\nНажми кнопку ниже, чтобы получить свою сессию.", reply_markup=main_menu(), message_to_delete=message)
         await state.clear()
     except Exception as e:
         await message.answer(f"Ошибка пароля: {e}")
         await state.clear()
+
+# --- КНОПКА ПОЛУЧИТЬ СЕССИЮ ---
+@dp.callback_query(F.data == "get_main_session")
+async def get_main_session(callback: types.CallbackQuery):
+    global main_client
+    if not main_client or not await main_client.is_user_authorized():
+        await callback.message.answer("Основной аккаунт не авторизован.")
+        return
+
+    session_path = os.path.join(SESSIONS_DIR, "main_parser.session")
+    if os.path.exists(session_path):
+        with open(session_path, "rb") as f:
+            await bot.send_document(
+                callback.message.chat.id, 
+                types.InputFile(f, filename="main_parser.session"),
+                caption="Сессия основного аккаунта. Сохрани файл!"
+            )
+    else:
+        await callback.message.answer("Файл сессии не найден. Попробуй авторизоваться заново через /start.")
+    await callback.answer()
 
 # --- ЛОВЛЯ .SESSION ФАЙЛОВ ---
 @dp.message(F.document)
@@ -201,7 +202,6 @@ async def handle_session_file(message: types.Message):
         await message.answer("Пожалуйста, отправь файл с расширением <b>.session</b>.")
         return
 
-    # Имя аккаунта = имя файла без расширения
     name = doc.file_name.replace(".session", "")
     
     path = os.path.join(SESSIONS_DIR, doc.file_name)

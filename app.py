@@ -192,9 +192,19 @@ async def auth_phone(message: types.Message, state: FSMContext):
             main_client = TelegramClient(StringSession(), API_ID, API_HASH)
         if not main_client.is_connected():
             await main_client.connect()
-        sent = await main_client.send_code_request(phone)
-        await state.update_data(main_phone=phone, main_code_hash=sent.phone_code_hash)
-        await message.answer("Код:")
+        
+        # Запрашиваем код через SMS, чтобы он не сгорал при пересылке в Telegram
+        sent = await main_client.send_code_request(phone, force_sms=True)
+        
+        # Сохраняем сессию и phone_code_hash в FSM
+        session_str = StringSession.save(main_client.session)
+        await state.update_data(
+            main_phone=phone,
+            main_code_hash=sent.phone_code_hash,
+            main_session=session_str
+        )
+        
+        await message.answer("Код отправлен по SMS. Введи его сюда (если код пришёл в Telegram — обфусцируй, например, прибавь 10000 и потом вычти):")
         await state.set_state(States.waiting_main_code)
     except Exception as e:
         await message.answer(f"Ошибка: {e}")
@@ -206,18 +216,20 @@ async def auth_code(message: types.Message, state: FSMContext):
     data = await state.get_data()
     phone = data.get('main_phone')
     code_hash = data.get('main_code_hash')
-    code = message.text.replace(" ", "")
+    session_str = data.get('main_session')
     
-    if not phone or not code_hash:
+    if not phone or not code_hash or not session_str:
         await message.answer("Сессия входа потерялась. Начни заново через /start.")
         await state.clear()
         return
     
+    code = message.text.replace(" ", "")
     try:
         if main_client is None:
-            main_client = TelegramClient(StringSession(), API_ID, API_HASH)
+            main_client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
         if not main_client.is_connected():
             await main_client.connect()
+        
         await main_client.sign_in(phone, code, phone_code_hash=code_hash)
         sess = StringSession.save(main_client.session)
         asyncio.create_task(asyncio.to_thread(db_save_session, "main_parser", sess))
@@ -283,11 +295,11 @@ async def farm_phone(message: types.Message, state: FSMContext):
     try:
         temp_client = TelegramClient(StringSession(), API_ID, API_HASH)
         await temp_client.connect()
-        sent = await temp_client.send_code_request(phone)
+        sent = await temp_client.send_code_request(phone, force_sms=True)
         await state.update_data(farm_code_hash=sent.phone_code_hash)
         await state.update_data(farm_temp_session=StringSession.save(temp_client.session))
         await temp_client.disconnect()
-        await message.answer("Код из Telegram:")
+        await message.answer("Код отправлен по SMS:")
         await state.set_state(States.waiting_farm_code)
     except Exception as e:
         await message.answer(f"Ошибка отправки кода: {e}")
